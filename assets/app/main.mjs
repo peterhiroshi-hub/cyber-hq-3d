@@ -233,7 +233,19 @@ function applyThemeVisuals(mode) {
 
 function applySnapshot(rawSnap) {
   if (!rawSnap) return
-  const snap = { ...rawSnap }
+  if (rawSnap.refreshRequired === true) {
+    void refreshNow()
+    return
+  }
+  const blueprints =
+    Array.isArray(rawSnap.blueprints) && rawSnap.blueprints.length > 0
+      ? rawSnap.blueprints
+      : latestSnap?.blueprints || []
+  const studioPresets =
+    Array.isArray(rawSnap.studioPresets) && rawSnap.studioPresets.length > 0
+      ? rawSnap.studioPresets
+      : latestSnap?.studioPresets || []
+  const snap = { ...rawSnap, blueprints, studioPresets }
 
   // Guard against transient stale-poll flicker during rapid doctrine switching
   if (themeLock) {
@@ -465,6 +477,17 @@ document.getElementById('live-ops-toggle').addEventListener('click', () => {
   }
 })
 
+window.addEventListener('resize', () => {
+  if (window.innerWidth <= 780 && !drawerEl.classList.contains('collapsed')) {
+    const hud = document.getElementById('live-ops-hud')
+    if (hud && !hud.classList.contains('collapsed')) {
+      hud.classList.add('collapsed')
+      const caret = document.getElementById('live-ops-caret')
+      if (caret) caret.textContent = '+'
+    }
+  }
+})
+
 // Wire HUD Controls
 for (const btn of document.querySelectorAll('#theme-buttons [data-theme]')) {
   btn.addEventListener('click', () => switchThemeDoctrine(btn.dataset.theme))
@@ -643,7 +666,7 @@ function collectBundleSpecsFromSnap(snap) {
   for (const h of snap?.hosts || []) {
     specs.push({
       blueprintId: 'host-carrier',
-      colorHex: h.online ? (h.isControlPlane ? '#ff8c00' : '#00f0ff') : '#475569'
+      colorHex: h.online ? '#22d3ee' : '#ef4444'
     })
   }
   for (const w of snap?.workers || []) {
@@ -667,8 +690,10 @@ function collectBundleSpecsFromSnap(snap) {
   const corePrefetch = scene.preloadModelBundle([
     { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
     { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
-    { blueprintId: 'host-carrier', colorHex: '#00f0ff' },
-    { blueprintId: 'host-carrier', colorHex: '#ff8c00' },
+    { blueprintId: 'host-carrier', colorHex: '#22d3ee' },
+    { blueprintId: 'host-carrier', colorHex: '#ef4444' },
+    { blueprintId: 'host-carrier', colorHex: '#38bdf8' },
+    { blueprintId: 'host-carrier', colorHex: '#475569' },
     { blueprintId: 'worker-pod', colorHex: '#00ff9d' }
   ]).catch(() => undefined)
 

@@ -15,22 +15,76 @@ const SQUAD_COLORS = [
   ['emerald', '#00ff9d']
 ]
 
-const STARTER_FORGE_SCRIPT = `chassis = loft([(0.0, [(-0.26,-0.14),(0.26,-0.14),(0.26,0.14),(-0.26,0.14)]), (0.72, [(-0.18,-0.12),(0.18,-0.12),(0.18,0.12),(-0.18,0.12)])])
-  | bevel(sharp, 0.012, segs=2)
-  | mat("chassis", color=(0.20, 0.24, 0.32), metallic=0.84, roughness=0.26)
+const STARTER_FORGE_SCRIPT = `def leg_geo(xs) = loft([(0.00, [(xs*0.24-0.14,-0.21),(xs*0.24+0.14,-0.21),(xs*0.24+0.13,0.16),(xs*0.24-0.13,0.16)]), (0.14, [(xs*0.24-0.12,-0.14),(xs*0.24+0.12,-0.14),(xs*0.24+0.12,0.13),(xs*0.24-0.12,0.13)]), (0.48, [(xs*0.24-0.13,-0.15),(xs*0.24+0.13,-0.15),(xs*0.24+0.13,0.13),(xs*0.24-0.13,0.13)]), (0.78, [(xs*0.24-0.15,-0.15),(xs*0.24+0.15,-0.15),(xs*0.24+0.15,0.15),(xs*0.24-0.15,0.15)])])
 
-armor = loft([(0.72, [(-0.28,-0.16),(0.28,-0.16),(0.28,0.16),(-0.28,0.16)]), (1.20, [(-0.40,-0.22),(0.40,-0.22),(0.40,0.22),(-0.40,0.22)])])
-  | add(box(0.84, 0.30, 0.22, at=(0.0, 0.0, 1.09)))
-  | cut(box(0.24, 0.09, 0.14, at=(0.0, -0.20, 1.02)))
+leg_l = leg_geo(-1) | add(box(0.18, 0.09, 0.20, at=(-0.24, -0.15, 0.48))) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+leg_r = leg_geo(1) | add(box(0.18, 0.09, 0.20, at=(0.24, -0.15, 0.48))) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+
+pelvis = loft([(0.78, [(-0.34,-0.16),(0.34,-0.16),(0.34,0.16),(-0.34,0.16)]), (1.02, [(-0.28,-0.14),(0.28,-0.14),(0.28,0.14),(-0.28,0.14)])])
+  | add(box(0.22, 0.10, 0.20, at=(-0.20, -0.15, 0.90)))
+  | add(box(0.22, 0.10, 0.20, at=(0.20, -0.15, 0.90)))
+  | add(box(0.14, 0.12, 0.22, at=(0.0, -0.16, 0.90)))
   | bevel(sharp, 0.014, segs=2)
-  | mat("armor", color=(0.00, 0.94, 1.00), metallic=0.62, roughness=0.22)
+  | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.28)
 
-visor = box(0.20, 0.04, 0.10, at=(0.0, -0.175, 1.02))
-  | bevel(sharp, 0.006)
-  | mat("visor", color=(1.0, 0.72, 0.0), metallic=0.25, roughness=0.10, emissive=(1.0, 0.65, 0.0), emissive_strength=2.3)
+torso = loft([(1.02, [(-0.28,-0.16),(0.28,-0.16),(0.28,0.16),(-0.28,0.16)]), (1.48, [(-0.40,-0.22),(0.40,-0.22),(0.40,0.22),(-0.40,0.22)])])
+  | add(box(0.84, 0.32, 0.22, at=(0.0, 0.0, 1.37)))
+  | add(box(0.46, 0.12, 0.32, at=(0.0, 0.18, 1.30)))
+  | cut(box(0.24, 0.09, 0.14, at=(0.0, -0.205, 1.28)))
+  | bevel(sharp, 0.014, segs=2)
+  | mat("squad_accent", color=(0.00, 0.94, 1.00), metallic=0.62, roughness=0.24)
 
-_pauldron = box(0.26, 0.28, 0.22) | bevel(sharp, 0.014, segs=2) | mat("wing_accent", color=(0.00, 0.94, 1.00), metallic=0.66, roughness=0.22)
-pauldrons = inst(_pauldron, at=[(-0.55, 0.0, 1.09), (0.55, 0.0, 1.09)], group="mecha/shoulders")`
+psycho_core = box(0.20, 0.055, 0.11, at=(0.0, -0.1875, 1.28))
+  | bevel(sharp, 0.008, segs=2)
+  | mat("psycho_visor", color=(0.00, 0.94, 1.00), metallic=0.20, roughness=0.10, emissive=(0.00, 0.89, 0.95), emissive_strength=2.2)
+
+collar = box(0.44, 0.24, 0.07, z0=1.48)
+  | bevel(sharp, 0.008, segs=2)
+  | mat("gold_vfin", color=(0.96, 0.78, 0.22), metallic=0.90, roughness=0.18)
+
+_pauldron = box(0.32, 0.34, 0.28) | bevel(sharp, 0.016, segs=2) | mat("squad_accent", color=(0.00, 0.94, 1.00), metallic=0.62, roughness=0.24)
+pauldrons = inst(_pauldron, at=[(-0.58, 0.0, 1.40), (0.58, 0.0, 1.40)], group="rx00/shoulders")
+
+_arm = box(0.19, 0.21, 0.50) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+arms = inst(_arm, at=[(-0.58, 0.0, 1.01), (0.58, 0.0, 1.01)], group="rx00/arms")
+
+shield = extrude2d([(-0.18,-0.44),(0.18,-0.44),(0.22,0.44),(-0.22,0.44)], -0.045, 0.045)
+  | rot(0, 90, 0)
+  | move(-0.72, -0.02, 1.02)
+  | bevel(sharp, 0.012, segs=2)
+  | mat("squad_accent", color=(0.00, 0.94, 1.00), metallic=0.62, roughness=0.24)
+
+backpack = box(0.46, 0.24, 0.34, at=(0.0, 0.36, 1.30))
+  | bevel(sharp, 0.015, segs=2)
+  | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.28)
+
+wing_l = extrude2d([(-0.96,0.32),(-0.23,0.26),(-0.23,0.44),(-1.06,0.58)], 1.24, 1.44)
+  | bevel(sharp, 0.01, segs=2)
+  | mat("fin_funnels", color=(0.00, 0.94, 1.00), metallic=0.66, roughness=0.22, emissive=(0.00, 0.89, 0.95), emissive_strength=0.45)
+
+wing_r = extrude2d([(0.23,0.26),(0.96,0.32),(1.06,0.58),(0.23,0.44)], 1.24, 1.44)
+  | bevel(sharp, 0.01, segs=2)
+  | mat("fin_funnels", color=(0.00, 0.94, 1.00), metallic=0.66, roughness=0.22, emissive=(0.00, 0.89, 0.95), emissive_strength=0.45)
+
+_vernier = revolve([(0.02, 0.0), (0.09, 0.02), (0.06, 0.16), (0.02, 0.16)], segs=18) | smooth(35) | mat("gold_vfin", color=(0.94, 0.76, 0.24), metallic=0.90, roughness=0.20)
+verniers = inst(_vernier, at=[(-0.14, 0.36, 0.97), (0.14, 0.36, 0.97)], group="rx00/thrusters")
+
+neck = cyl(0.09, 0.06, segs=16, z0=1.55) | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.28)
+
+helmet = loft([(1.61, [(-0.16,-0.16),(0.16,-0.16),(0.16,0.16),(-0.16,0.16)]), (1.92, [(-0.14,-0.14),(0.14,-0.14),(0.14,0.14),(-0.14,0.14)])])
+  | add(box(0.09, 0.24, 0.07, at=(0.0, 0.0, 1.94)))
+  | cut(box(0.22, 0.09, 0.09, at=(0.0, -0.14, 1.76)))
+  | bevel(sharp, 0.012, segs=2)
+  | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+
+visor = box(0.20, 0.035, 0.07, at=(0.0, -0.125, 1.76))
+  | mat("psycho_visor", color=(0.00, 0.94, 1.00), metallic=0.20, roughness=0.10, emissive=(0.00, 0.89, 0.95), emissive_strength=2.3)
+
+vfin = extrude2d([(0,0),(0.54,0.25),(0.50,0.33),(0,0.10),(-0.50,0.33),(-0.54,0.25)], 0.0, 0.04)
+  | rot(90, 0, 0)
+  | move(0, -0.165, 1.84)
+  | bevel(sharp, 0.004)
+  | mat("gold_vfin", color=(0.96, 0.78, 0.22), metallic=0.90, roughness=0.18)`
 
 function encodeUtf8Base64(str) {
   const bytes = new TextEncoder().encode(String(str ?? ''))
@@ -146,6 +200,8 @@ export class CommandDrawer {
       code: STARTER_FORGE_SCRIPT,
       result: null,
       compiling: false,
+      openingPreset: false,
+      initializedFromServer: false,
       preview: null,
       selectedPart: '',
       assignKind: 'bot',
@@ -212,8 +268,26 @@ export class CommandDrawer {
     } else if (view === 'rex') {
       this.renderRexView()
     } else if (view === 'studio') {
-      if (!this.studioState.result && !this.studioState.compiling) {
-        this.runStudioEval()
+      if (!this.studioState.openingPreset && !this.studioState.result && !this.studioState.compiling) {
+        if (!this.studioState.initializedFromServer) {
+          this.studioState.initializedFromServer = true
+          const pid = this.studioState.presetId || 'gundam-command'
+          void this.apiRequest('hq3d.getBlueprintSource', { presetId: pid, blueprintId: pid })
+            .then((src) => {
+              if (src?.ok && src.code && !this.studioState.result) {
+                this.studioState.code = src.code
+                this.studioState.unit = src.unit || 'm'
+              }
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              if (!this.studioState.result && !this.studioState.compiling) {
+                void this.runStudioEval({ replace: true })
+              }
+            })
+        } else {
+          this.runStudioEval({ replace: true })
+        }
       }
       if (!this.studioState.specText) {
         this.loadStudioSpec('core')
@@ -244,7 +318,16 @@ export class CommandDrawer {
     this.render()
   }
 
-  setSnapshot(snap) {
+  setSnapshot(nextSnap) {
+    const blueprints =
+      Array.isArray(nextSnap?.blueprints) && nextSnap.blueprints.length > 0
+        ? nextSnap.blueprints
+        : this.snap?.blueprints || []
+    const studioPresets =
+      Array.isArray(nextSnap?.studioPresets) && nextSnap.studioPresets.length > 0
+        ? nextSnap.studioPresets
+        : this.snap?.studioPresets || []
+    const snap = { ...nextSnap, blueprints, studioPresets }
     this.snap = snap
     if (!this.selection?.id) {
       this.selection = { kind: 'core', id: 'magi-core' }
@@ -289,15 +372,21 @@ export class CommandDrawer {
     this.studioState.selectedPart = ''
     this.studioState.txMessage = ''
     this.studioState.result = null
-    await this.safeRun(async () => {
-      const src = await this.apiRequest('hq3d.getBlueprintSource', { blueprintId, customModelKey, colorHex, presetId })
-      if (src?.ok && src.code) {
-        this.studioState.code = src.code
-        this.studioState.unit = src.unit || 'm'
-      }
-    })
-    this.onOpenView('studio')
-    await this.runStudioEval({ replace: true })
+    this.studioState.openingPreset = true
+    try {
+      await this.safeRun(async () => {
+        const src = await this.apiRequest('hq3d.getBlueprintSource', { blueprintId, customModelKey, colorHex, presetId })
+        if (src?.ok && src.code) {
+          this.studioState.code = src.code
+          this.studioState.unit = src.unit || 'm'
+          this.studioState.initializedFromServer = true
+        }
+      })
+      this.onOpenView('studio')
+      await this.runStudioEval({ replace: true })
+    } finally {
+      this.studioState.openingPreset = false
+    }
   }
 
   async runStudioEval(extra = {}) {
@@ -1778,7 +1867,7 @@ export class CommandDrawer {
     for (const el of targetEl.querySelectorAll('[data-sq-bcast]')) {
       el.addEventListener('click', () => this.safeRun(async () => {
         const sid = el.dataset.sqBcast
-        const body = targetEl.querySelector(`[data-sq-bcast-txt="${sid}"]`)?.value || ''
+        const body = targetEl.querySelector(`[data-sq-bcast-txt="${cssEsc(sid)}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.sendBotMessage', {
           targetKind: 'squad',
           targetId: sid,
@@ -1959,7 +2048,7 @@ export class CommandDrawer {
     for (const el of targetEl.querySelectorAll('[data-mem-add]')) {
       el.addEventListener('click', () => this.safeRun(async () => {
         const dir = el.dataset.memAdd
-        const fact = targetEl.querySelector(`[data-mem-add-txt="${dir}"]`)?.value || ''
+        const fact = targetEl.querySelector(`[data-mem-add-txt="${cssEsc(dir)}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.memoryAction', { action: 'append', botDir: dir, fact })
         this.dirtyFields.delete(`mem-add-${dir}`)
         this.toast(res?.detail || 'Memory updated')
@@ -1969,7 +2058,7 @@ export class CommandDrawer {
     for (const el of targetEl.querySelectorAll('[data-mem-forget]')) {
       el.addEventListener('click', () => this.safeRun(async () => {
         const dir = el.dataset.memForget
-        const fact = targetEl.querySelector(`[data-mem-forget-txt="${dir}"]`)?.value || ''
+        const fact = targetEl.querySelector(`[data-mem-forget-txt="${cssEsc(dir)}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.memoryAction', { action: 'forget', botDir: dir, fact })
         this.dirtyFields.delete(`mem-forget-${dir}`)
         this.toast(res?.detail || 'Fact forgotten')

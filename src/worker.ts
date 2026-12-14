@@ -125,6 +125,77 @@ interface StoredCustomModel {
   updatedAt: number
 }
 
+function isGenericBotTitle(raw: string | null | undefined, botName: string, dirName: string): boolean {
+  const s = (raw || '').trim().toLowerCase()
+  if (!s) return true
+  return s === botName.toLowerCase() || s === dirName.toLowerCase()
+}
+
+export function buildPanelPushSnapshot(snap: Hq3dSnapshot): Record<string, unknown> {
+  const trimHosts = (dropTailLines = false): HostNodeInfo[] =>
+    (snap.hosts || []).map((h) => {
+      if (!h.rex?.blocks?.length) return h
+      return {
+        ...h,
+        rex: {
+          ...h.rex,
+          blocks: h.rex.blocks.map((blk) => ({
+            ...blk,
+            tailLines: dropTailLines
+              ? undefined
+              : Array.isArray(blk.tailLines)
+                ? blk.tailLines.slice(-4).map((l) => String(l).slice(0, 240))
+                : undefined
+          }))
+        }
+      }
+    })
+
+  const trimWorkers = (maxInactive: number): WorkerNodeInfo[] => {
+    const important: WorkerNodeInfo[] = []
+    const rest: WorkerNodeInfo[] = []
+    for (const w of snap.workers || []) {
+      if (w.state === 'working' || w.state === 'permission' || w.state === 'failed' || w.stalled) {
+        important.push(w)
+      } else {
+        rest.push(w)
+      }
+    }
+    return [...important, ...rest.slice(0, maxInactive)]
+  }
+
+  const slimPass1: Record<string, unknown> = {
+    ...snap,
+    hosts: trimHosts(false),
+    workers: trimWorkers(20),
+    opsFeed: (snap.opsFeed || []).slice(0, 25),
+    blueprints: [],
+    studioPresets: []
+  }
+  if (Buffer.byteLength(JSON.stringify(slimPass1), 'utf8') < 220 * 1024) {
+    return slimPass1
+  }
+
+  const slimPass2: Record<string, unknown> = {
+    ...snap,
+    hosts: trimHosts(true),
+    workers: trimWorkers(8),
+    opsFeed: (snap.opsFeed || []).slice(0, 10),
+    blueprints: [],
+    studioPresets: []
+  }
+  if (Buffer.byteLength(JSON.stringify(slimPass2), 'utf8') < 220 * 1024) {
+    return slimPass2
+  }
+
+  return {
+    refreshRequired: true,
+    generatedAt: snap.generatedAt,
+    themeMode: snap.themeMode,
+    summary: snap.summary
+  }
+}
+
 function isCwdPrefix(cwd: string | null | undefined, base: string | null | undefined): boolean {
   if (!cwd || !base) return false
   const cleanBase = base.length > 1 && base.endsWith('/') ? base.slice(0, -1) : base
@@ -904,11 +975,15 @@ export class CyberHq3dRuntime {
         activeW[0]?.sessionTitle ||
         activeW[0]?.title ||
         activeDispatches[0]?.title ||
-        activePsInfo?.title ||
+        activeDispatches[0]?.comment ||
+        (activePsInfo?.title && !isGenericBotTitle(activePsInfo.title, b.name, b.dirName) ? activePsInfo.title : null) ||
         matchedRexWorking?.oscTitle ||
         (hostAgentActive && typeof (hostAgentActive.task as { title?: unknown } | undefined)?.title === 'string'
           ? String((hostAgentActive.task as { title: string }).title)
-          : null) ||
+          : typeof hostAgentActive?.lastAsked === 'string'
+            ? String(hostAgentActive.lastAsked)
+            : null) ||
+        activePsInfo?.title ||
         null
       b.activeSessionTitle = rawSessionTitle ? redactSecrets(rawSessionTitle) : null
       b.activeToolName = activeW[0]?.activeToolName || activePsInfo?.toolName || null
@@ -924,6 +999,32 @@ export class CyberHq3dRuntime {
       const ownNy = needsYou.filter((ny) => ny.bot === b.name)
       b.needsYouCount = ownNy.length
       b.needsYouSummary = ownNy[0]?.title || null
+    }
+
+    // Populate descriptive mission titles from recent chats for active working bots that only had generic bot names
+    const botsNeedingChatTitle = bots.filter(
+      (b) => b.state === 'working' && isValidBotName(b.name) && isGenericBotTitle(b.activeSessionTitle, b.name, b.dirName)
+    )
+    if (botsNeedingChatTitle.length > 0) {
+      await mapConcurrentBounded(botsNeedingChatTitle.slice(0, 8), 4, async (b) => {
+        const res = await this.cli(['bot', 'chats', '--bot', b.name, '--json'], 2000)
+        const chats = Array.isArray((res as { chats?: unknown })?.chats)
+          ? ((res as { chats: Array<Record<string, unknown>> }).chats)
+          : Array.isArray(res)
+            ? (res as Array<Record<string, unknown>>)
+            : []
+        const workingChat =
+          chats.find((c) => isBotTurnActiveState(String(c.status || c.state || '')) || c.working === true) || chats[0]
+        if (!workingChat) return
+        const cand =
+          (typeof workingChat.lastAsked === 'string' && workingChat.lastAsked.trim()) ||
+          (typeof workingChat.title === 'string' && !isGenericBotTitle(workingChat.title, b.name, b.dirName) && workingChat.title.trim()) ||
+          (typeof workingChat.topic === 'string' && workingChat.topic.trim()) ||
+          ''
+        if (cand) {
+          b.activeSessionTitle = redactSecrets(cand.slice(0, 140))
+        }
+      })
     }
 
     this.opsFeed = diffOpsFeed({
@@ -992,7 +1093,7 @@ export class CyberHq3dRuntime {
   }
 
   private broadcastSnapshot(snap: Hq3dSnapshot): void {
-    this.orca?.panels?.post('hq3d.snapshot', snap)
+    this.orca?.panels?.post('hq3d.snapshot', buildPanelPushSnapshot(snap) as never)
     const data = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`
     for (const res of this.sseClients) {
       if (res.destroyed || res.writableEnded) {
@@ -1680,7 +1781,10 @@ export class CyberHq3dRuntime {
         Promise.all([
           this.getModelGlbBytes({ blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' }).catch(() => null),
           this.getModelGlbBytes({ blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' }).catch(() => null),
-          this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#00f0ff' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#22d3ee' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#ef4444' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#38bdf8' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#475569' }).catch(() => null),
           this.getModelGlbBytes({ blueprintId: 'worker-pod', colorHex: '#00ff9d' }).catch(() => null),
           this.getModelGlbBytes({ blueprintId: 'gundam-command', colorHex: '#00f0ff' }).catch(() => null),
           this.getModelGlbBytes({ blueprintId: 'eva-unit-01', colorHex: '#a77bff' }).catch(() => null)

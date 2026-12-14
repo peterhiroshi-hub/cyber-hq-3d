@@ -61,7 +61,13 @@ export interface RawHostEntry {
 }
 
 export interface RawBotClient {
+  id?: string
+  clientId?: string
   name?: string
+  machineName?: string
+  hostname?: string
+  platform?: string
+  connected?: boolean
   onClient?: string
   bots?: RawBot[]
 }
@@ -114,6 +120,8 @@ export interface RawWorktreePs {
     state?: string
     title?: string
     taskTitle?: string
+    lastAsked?: string
+    prompt?: string
     displayName?: string
     conversationName?: string
     toolName?: string
@@ -1126,6 +1134,15 @@ function normalizeHostKey(raw: string): string {
     .replace(/\.tail[a-z0-9-]*\.ts\.net$/, '')
 }
 
+function isIgnoredNonComputeSshAlias(rawName: string, sshId = ''): boolean {
+  const candidates = [rawName, sshId].map((s) => s.trim().toLowerCase()).filter(Boolean)
+  for (const c of candidates) {
+    if (/(?:^|\.)(?:github\.com|gitlab\.com|bitbucket\.org)$/.test(c)) return true
+    if (c === 'colima' || c.startsWith('lima-')) return true
+  }
+  return false
+}
+
 export function discoverHostDescriptors(params: {
   localHostname: string
   rawEnvs: RawEnv[]
@@ -1281,6 +1298,7 @@ export function discoverHostDescriptors(params: {
     const isPairedEnv = h.kind === 'paired' || h.kind === 'environment' || String(h.selector || '').includes('--environment')
     const isSsh = h.kind === 'ssh' || String(h.selector || '').includes('ssh:')
     const sshId = isSsh ? (h.machineName || h.name || (h.id || '').replace(/^ssh:/, '')) : ''
+    if (isSsh && isIgnoredNonComputeSshAlias(rawName, sshId)) continue
     const st = String(h.status || '').toLowerCase()
     const hintedOnline =
       typeof h.connected === 'boolean'
@@ -1288,6 +1306,17 @@ export function discoverHostDescriptors(params: {
         : st === 'connected' || st === 'ready' || st === 'online'
           ? true
           : null
+    if (isSsh && hintedOnline !== true) {
+      const normCandidates = [rawName, sshId, h.machineName || ''].map(normalizeHostKey).filter(Boolean)
+      const explicitlyReferenced =
+        normCandidates.some((nk) =>
+          params.rawEnvs.some((e) => normalizeHostKey(e.name || e.id || '') === nk) ||
+          params.discoveredRexHosts.some((r) => normalizeHostKey(r.label) === nk) ||
+          Object.keys(params.sshTargets).some((k) => normalizeHostKey(k) === nk) ||
+          Object.keys(params.hubRelays).some((k) => normalizeHostKey(k) === nk)
+        )
+      if (!explicitlyReferenced) continue
+    }
     upsert({
       id: isPairedEnv ? (h.name || h.id || rawName) : rawName,
       label: h.name || h.machineName || rawName,
@@ -1301,16 +1330,43 @@ export function discoverHostDescriptors(params: {
     })
   }
 
+  const macEnvHosts = [...new Set(byNormKey.values())].filter(
+    (e) =>
+      e.kind === 'environment' &&
+      (/mac/i.test(e.id) || /mac/i.test(e.label) || /darwin|mac/i.test(e.platform || ''))
+  )
+
   for (const c of params.botClients || []) {
     const cname = (c.name || '').trim()
     if (!cname) continue
+    const aliases = [c.onClient, c.id, c.clientId, c.machineName, c.hostname].filter((x): x is string => Boolean(x && x.trim()))
+    const directMatch =
+      byNormKey.get(normalizeHostKey(cname)) ||
+      aliases.map((a) => byNormKey.get(normalizeHostKey(a))).find(Boolean)
+    if (directMatch) {
+      if (c.connected !== false) directMatch.hintedOnline = true
+      continue
+    }
+    if (/mac/i.test(cname) && macEnvHosts.length >= 1) {
+      // Deduplicate GUI client alias (e.g. "<User>'s Macbook") into an existing paired macOS environment carrier
+      const targetEnv =
+        macEnvHosts.find((e) => /macbook/i.test(e.id) && /macbook/i.test(cname)) ||
+        (macEnvHosts.length === 1 ? macEnvHosts[0] : null)
+      if (targetEnv) {
+        byNormKey.set(normalizeHostKey(cname), targetEnv)
+        for (const a of aliases) byNormKey.set(normalizeHostKey(a), targetEnv)
+        if (c.connected !== false) targetEnv.hintedOnline = true
+        continue
+      }
+    }
     upsert({
       id: cname,
       label: cname,
       kind: 'client',
       canQueryEnvCli: false,
-      hintedOnline: true,
-      aliases: c.onClient ? [c.onClient] : undefined
+      hintedOnline: c.connected !== false,
+      platform: c.platform || null,
+      aliases: aliases.length > 0 ? aliases : undefined
     })
   }
 
@@ -1383,9 +1439,11 @@ export function extractWorktreeAgentActivity(ps: RawWorktreePs): {
   const title =
     activeAgent?.taskTitle ||
     activeAgent?.title ||
+    activeAgent?.lastAsked ||
+    activeAgent?.prompt ||
     activeAgent?.conversationName ||
-    activeAgent?.displayName ||
     ps.comment ||
+    activeAgent?.displayName ||
     ps.displayName ||
     ps.title ||
     null

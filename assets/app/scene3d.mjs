@@ -61,7 +61,7 @@ const DOCTRINES = {
 }
 
 const CAMERA_PRESETS = {
-  overview: { pos: [0, 29, 44], target: [0, 3.0, 0] },
+  overview: { pos: [0, 32, 49], target: [0, 3.0, 0] },
   hangar: { pos: [0, 6.2, 17.0], target: [0, 1.3, 0] },
   hosts: { pos: [0, 21, 40], target: [0, 2.2, 0] },
   orbit: { pos: [0, 23, 33], target: [0, 10.5, 0] }
@@ -550,7 +550,7 @@ export class Scene3D {
     const aspect = w / Math.max(1, h)
     const aspectScale = aspect < 0.85 ? Math.min(1.62, 0.94 / Math.max(0.45, aspect)) : 1.0
     return {
-      pos: [0, Math.round(r * 1.08 * aspectScale), Math.round(r * 1.66 * aspectScale)],
+      pos: [0, Math.round(r * 1.18 * aspectScale), Math.round(r * 1.85 * aspectScale)],
       target: [0, aspect < 0.85 ? 3.8 : 3.0, 0]
     }
   }
@@ -1432,7 +1432,7 @@ export class Scene3D {
       if (vec.z > 1 || vec.z < -1) return { i, visible: false, isSel, isHov, prio: 0 }
       const x = (vec.x * 0.5 + 0.5) * w
       const y = (-vec.y * 0.5 + 0.5) * h
-      if (x < 10 || x > w - 10 || y < 14 || y > h) return { i, visible: false, isSel, isHov, prio: 0 }
+      if (x < -40 || x > w + 40 || y < 14 || y > h) return { i, visible: false, isSel, isHov, prio: 0 }
       const prio = isSel ? 120 : isHov ? 110 : (entry.priority ?? 20)
       return { i, visible: true, x, y, isSel, isHov, prio, entry }
     })
@@ -1442,9 +1442,9 @@ export class Scene3D {
     const visibleSet = new Set()
 
     for (const item of sorted) {
-      const boxW = Math.min(200, Math.max(68, item.entry.text.length * 5.8 + 14))
+      const boxW = Math.min(260, Math.max(72, item.entry.text.length * 6.6 + 18))
       const boxH = 20
-      const clampedX = Math.max(boxW / 2 + 6, Math.min(w - boxW / 2 - 6, item.x))
+      const clampedX = Math.max(boxW / 2 + 12, Math.min(w - boxW / 2 - 12, item.x))
       const inBottomCamPillBand = Math.abs(clampedX - w / 2) < 175
       const maxLabelY = inBottomCamPillBand ? Math.max(44, h - 56) : h - 14
       const clampedY = Math.max(24, Math.min(maxLabelY, item.y))
