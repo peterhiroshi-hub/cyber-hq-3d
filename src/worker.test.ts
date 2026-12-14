@@ -1,0 +1,797 @@
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs/promises'
+import * as http from 'node:http'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { describe, it } from 'node:test'
+import { OrcaKernelService, defaultBlueprintForRole, inferBotRole } from './orca-kernel.ts'
+import type { BotNodeInfo } from './protocol.ts'
+import { SCULTA_BLUEPRINTS, renderBlueprintScript } from './sculta-blueprints.ts'
+import { ScultaKernel, assertValidGlb } from './sculta-engine.ts'
+import {
+  REDACTED,
+  containsUnredactedSecret,
+  isSafeWorkingDir,
+  isTrustedLoopbackMutation,
+  isValidBotDir,
+  isValidBotName,
+  isValidRexId,
+  isValidSkillName,
+  isValidSshTarget,
+  posixSingleQuote,
+  redactEnvMap,
+  redactSecrets,
+  resolvePathInJail
+} from './security.ts'
+import {
+  attributeWorkerToBot,
+  buildRexFleetOverview,
+  diffOpsFeed,
+  isWorkerStalled,
+  unwrapOrcaCliEnvelope
+} from './telemetry.ts'
+import { CyberHq3dRuntime } from './worker.ts'
+
+describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
+  const kernel = new ScultaKernel()
+
+  it('compiles all 13 Sculta-Pipe blueprints strictly watertight with valid glTF headers and SHA-256 caching', async () => {
+    assert.equal(SCULTA_BLUEPRINTS.length, 13)
+    kernel.clearCache()
+
+    for (const bp of SCULTA_BLUEPRINTS) {
+      const script = renderBlueprintScript(bp.id, bp.defaultAccentHex)
+      const cold = await kernel.compileScriptToGlb(script, { strict: true, name: bp.id })
+      assert.equal(cold.cached, false, `${bp.id} cold compile should not be cached`)
+      assert.equal(cold.invariants.watertight, true, `${bp.id} must be watertight`)
+      assert.equal(cold.invariants.nonManifoldEdges, 0, `${bp.id} must have 0 non-manifold edges`)
+      assert.ok(cold.invariants.tris > 0, `${bp.id} must have positive triangles`)
+      assert.ok(cold.invariants.verts > 0, `${bp.id} must have positive vertices`)
+      assertValidGlb(cold.glb)
+
+      const warm = await kernel.compileScriptToGlb(script, { strict: true, name: bp.id })
+      assert.equal(warm.cached, true, `${bp.id} second compile must hit SHA-256 LRU cache`)
+      assert.equal(warm.sha256, cold.sha256)
+      assert.equal(warm.glb.byteLength, cold.glb.byteLength)
+    }
+  })
+
+  it('exports custom Sculta-Pipe models to glb, stl, step, svg, and png and rejects invalid scripts', async () => {
+    const validScript = 'body = box(1.2, 0.8, 0.6) | bevel(sharp, 0.04) | mat("alloy", color=(0.1, 0.8, 1.0), metallic=0.8)'
+
+    const glbOut = await kernel.exportCustomModel(validScript, 'glb', { strict: true })
+    assertValidGlb(glbOut.bytes)
+    assert.equal(glbOut.mimeType, 'model/gltf-binary')
+
+    const stlOut = await kernel.exportCustomModel(validScript, 'stl', { strict: true })
+    assert.ok(stlOut.bytes.byteLength > 84)
+
+    const stepOut = await kernel.exportCustomModel(validScript, 'step', { strict: true })
+    const stepText = Buffer.from(stepOut.bytes).toString('utf8')
+    assert.ok(stepText.includes('ISO-10303-21'))
+
+    const svgOut = await kernel.exportCustomModel(validScript, 'svg', { strict: true })
+    assert.ok(Buffer.from(svgOut.bytes).toString('utf8').includes('<svg'))
+
+    const pngOut = await kernel.exportCustomModel(validScript, 'png', { strict: true, size: 256, view: 'iso' })
+    assert.equal(pngOut.bytes[0], 0x89)
+    assert.equal(pngOut.bytes[1], 0x50) // PNG magic
+
+    // Non-manifold / syntax error must reject cleanly + 64 KiB export limit
+    await assert.rejects(() => kernel.compileScriptToGlb('bad = nonexistent_prim(1,2,3)', { strict: true }))
+    await assert.rejects(() => kernel.compileScriptToGlb('   ', { strict: true }))
+    const oversized = 'body = box(1,1,1)\n' + '// '.padEnd(65 * 1024, 'a')
+    await assert.rejects(() => kernel.exportCustomModel(oversized, 'glb', { strict: true }), /64 KiB/)
+  })
+})
+
+describe('2. CLI Arg-Array Safety, Input Validators & Path Jails', () => {
+  it('validates Rex IDs, SSH targets, working dirs, bot dirs, and skill names against injection', () => {
+    assert.equal(isValidRexId('worker-1:blk_02'), true)
+    assert.equal(isValidRexId('bad;rm -rf /'), false)
+    assert.equal(isValidRexId('-flag-injection'), false)
+    assert.equal(isValidRexId('../escape'), false)
+
+    assert.equal(isValidSshTarget('operator@host-01.internal'), true)
+    assert.equal(isValidSshTarget('-oProxyCommand=evil'), false)
+    assert.equal(isValidSshTarget('user@host;id'), false)
+
+    assert.equal(isSafeWorkingDir('/home/operator/repo'), true)
+    assert.equal(isSafeWorkingDir('~/projects/demo'), true)
+    assert.equal(isSafeWorkingDir('/tmp/a;whoami'), false)
+    assert.equal(isSafeWorkingDir('/tmp/../etc/passwd'), false)
+
+    assert.equal(isValidBotDir('alpha-bot'), true)
+    assert.equal(isValidBotDir('..'), false)
+    assert.equal(isValidBotDir('a/b'), false)
+
+    assert.equal(isValidSkillName('my-custom-skill'), true)
+    assert.equal(isValidSkillName('Bad_Skill'), false)
+
+    assert.equal(posixSingleQuote("it's safe; $(id)"), "'it'\\''s safe; $(id)'")
+  })
+
+  it('enforces canonical realpath containment and rejects symlink escapes', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-jail-'))
+    const botsDir = path.join(tmpRoot, 'bots')
+    const outsideDir = path.join(tmpRoot, 'outside')
+    await fs.mkdir(path.join(botsDir, 'unit-01', 'memory'), { recursive: true })
+    await fs.mkdir(outsideDir, { recursive: true })
+    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET', 'utf8')
+    await fs.writeFile(path.join(botsDir, 'unit-01', 'SOUL.md'), '# Unit 01', 'utf8')
+    await fs.symlink(path.join(outsideDir, 'secret.txt'), path.join(botsDir, 'unit-01', 'escape.md'))
+    await fs.symlink(path.join(outsideDir, 'nonexistent-target.txt'), path.join(botsDir, 'unit-01', 'dangling.md'))
+
+    const okPath = await resolvePathInJail(botsDir, 'unit-01', 'SOUL.md')
+    assert.ok(okPath.endsWith(path.join('unit-01', 'SOUL.md')))
+
+    await assert.rejects(() => resolvePathInJail(botsDir, '..', 'outside', 'secret.txt'))
+    await assert.rejects(() => resolvePathInJail(botsDir, 'unit-01', 'escape.md'))
+    await assert.rejects(() => resolvePathInJail(botsDir, 'unit-01', 'dangling.md'), /Dangling or escaping symlink rejected/)
+
+    await fs.rm(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('rejects pre-jail symlinked skills/ and dangling .bak symlinks without creating outside files', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-prejail-'))
+    const botsDir = path.join(tmpRoot, 'bots')
+    const outsideDir = path.join(tmpRoot, 'outside')
+    await fs.mkdir(path.join(botsDir, 'alpha-bot'), { recursive: true })
+    await fs.mkdir(outsideDir, { recursive: true })
+    await fs.writeFile(path.join(botsDir, 'alpha-bot', 'SOUL.md'), '# Alpha', 'utf8')
+    await fs.symlink(outsideDir, path.join(botsDir, 'alpha-bot', 'skills'))
+    await fs.symlink(path.join(outsideDir, 'pwned-bak.txt'), path.join(botsDir, 'alpha-bot', 'SOUL.md.bak'))
+
+    const svc = new OrcaKernelService({ botsDir, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+
+    const skRes = await svc.actSkill({
+      action: 'createBotSkill',
+      botDir: 'alpha-bot',
+      skillName: 'evil-skill',
+      markdown: '# Evil'
+    })
+    assert.equal(skRes.ok, false)
+    const outsideEntries = await fs.readdir(outsideDir)
+    assert.equal(outsideEntries.length, 0, 'actSkill must not create any directory inside symlinked outsideDir')
+
+    const soulRes = await svc.updateBotSoul('alpha-bot', '# New Alpha')
+    assert.equal(soulRes.ok, false)
+    await assert.rejects(() => fs.access(path.join(outsideDir, 'pwned-bak.txt')))
+
+    await fs.rm(tmpRoot, { recursive: true, force: true })
+  })
+})
+
+describe('3. Secret Redaction & Write Guards', () => {
+  it('redacts sensitive tokens in text & MCP env maps and blocks unredacted secret writes', async () => {
+    const rawSecrets = [
+      'ghp_' + '1234567890abcdefghij1234',
+      'ntn_' + '1234567890abcdefghij1234',
+      'AKIA' + 'IOSFODNN7EXAMPLE',
+      'ASIA' + 'IOSFODNN7EXAMPLE',
+      'AIza' + 'SyDaGmWKa4JsXZ-HjGw7ISLn_3nam020269',
+      'eyJhbGciOiJIUzI1NiJ9.payload.sig12345',
+      'BasicAuthPayload123456',
+      'super_secret_value_12345',
+      'urlpass12345',
+      'qtoksecret999'
+    ]
+    const sample = [
+      `gh=${rawSecrets[0]}`,
+      `ntn=${rawSecrets[1]}`,
+      `aws=${rawSecrets[2]}`,
+      `sts=${rawSecrets[3]}`,
+      `goog=${rawSecrets[4]}`,
+      `hdr=Bearer ${rawSecrets[5]}`,
+      `auth=Basic ${rawSecrets[6]}`,
+      `API_KEY=${rawSecrets[7]}`,
+      `url=https://alice:${rawSecrets[8]}@example.com/hook?token=${rawSecrets[9]}&x=1`
+    ].join('\n')
+
+    assert.equal(containsUnredactedSecret(sample), true)
+    const clean = redactSecrets(sample)
+    assert.equal(containsUnredactedSecret(clean), false)
+    assert.ok(clean.includes(REDACTED))
+    for (const secret of rawSecrets) {
+      assert.equal(clean.includes(secret), false, `raw secret remained unredacted: ${secret}`)
+    }
+
+    const envRed = redactEnvMap({ NOTION_TOKEN: 'secret-value-xyz', EMPTY: '' })
+    assert.equal(envRed.NOTION_TOKEN, REDACTED)
+    assert.equal(envRed.EMPTY, '')
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-sec-'))
+    const botsDir = path.join(tmpRoot, 'bots')
+    await fs.mkdir(path.join(botsDir, 'alpha-bot'), { recursive: true })
+    const svc = new OrcaKernelService({ botsDir, orcaBin: null, rexBin: null, wikiBin: null })
+
+    const soulRes = await svc.updateBotSoul('alpha-bot', `key=${'sk-proj-abcdef1234567890xyz'}`)
+    assert.equal(soulRes.ok, false)
+
+    const memRes = await svc.actMemory({ action: 'append', botDir: 'alpha-bot', fact: `Bearer ${'AbCdEfGhIjKlMnOpQrStUvWx'}` })
+    assert.equal(memRes.ok, false)
+
+    await fs.rm(tmpRoot, { recursive: true, force: true })
+  })
+})
+
+describe('4. OrcaKernelService: Bot Files, Memory, Skills, MCP, Wiki, Squads & Attribution', () => {
+  it('manages Bot SOUL.md backups, MEMORY.md budget/append/forget, per-bot skills, MCP redaction, and Wiki fallback', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-kernel-'))
+    const botsDir = path.join(tmpRoot, 'bots')
+    const botA = path.join(botsDir, 'alpha-dev')
+    const groupDir = path.join(botsDir, 'group-strike')
+    const claudeCfg = path.join(tmpRoot, 'claude.json')
+    await fs.mkdir(path.join(botA, 'memory'), { recursive: true })
+    await fs.mkdir(path.join(botA, 'skills', 'custom-nav'), { recursive: true })
+    await fs.mkdir(groupDir, { recursive: true })
+
+    await fs.writeFile(path.join(botA, 'bot.json'), JSON.stringify({ id: 'bot-a', name: 'alpha-dev', agent: 'codex', purpose: 'Delivery unit' }))
+    await fs.writeFile(path.join(botA, 'SOUL.md'), '# Original Soul\n', 'utf8')
+    await fs.writeFile(path.join(botA, 'MEMORY.md'), '# Memory\n- 2026-01-01: Keep tests green\n', 'utf8')
+    await fs.writeFile(path.join(botA, 'memory', '2026-01-02.md'), `Daily note\nAPI_KEY=${'verysecretkey12345'}`, 'utf8')
+    await fs.writeFile(path.join(botA, 'skills', 'custom-nav', 'SKILL.md'), '---\nname: custom-nav\ndescription: Nav helper\n---\nBody', 'utf8')
+    await fs.writeFile(path.join(groupDir, 'bot.json'), JSON.stringify({ id: 'grp-1', name: 'Strike Team', kind: 'group', members: ['alpha-dev'] }))
+    await fs.writeFile(claudeCfg, JSON.stringify({
+      mcpServers: {
+        notion: { command: 'npx', env: { NOTION_TOKEN: 'secret-token-value' } }
+      }
+    }))
+
+    const calls: Array<{ file: string; args: readonly string[] }> = []
+    const svc = new OrcaKernelService({
+      botsDir,
+      globalSkillsDirs: [],
+      mcpConfigPaths: [claudeCfg],
+      orcaBin: '/usr/local/bin/orca',
+      rexBin: null,
+      wikiBin: null,
+      execFn: async (file, args) => {
+        calls.push({ file, args })
+        if (args[0] === 'skills' && args[1] === 'installed') return { stdout: '{"skills":[]}', stderr: '' }
+        if (args[0] === 'mcp' && args[1] === 'list') return { stdout: '{"servers":[]}', stderr: '' }
+        return { stdout: '{}', stderr: '' }
+      }
+    })
+
+    // SOUL.md update + backup
+    const soulUp = await svc.updateBotSoul('alpha-dev', '# Updated Soul\n')
+    assert.equal(soulUp.ok, true)
+    assert.ok(soulUp.backupPath)
+    assert.equal(await fs.readFile(path.join(botA, 'SOUL.md'), 'utf8'), '# Updated Soul\n')
+    assert.equal(await fs.readFile(soulUp.backupPath!, 'utf8'), '# Original Soul\n')
+
+    // Memory append + search + exact-line forget + daily redaction
+    const appRes = await svc.actMemory({ action: 'append', botDir: 'alpha-dev', fact: 'Verify watertight GLB' })
+    assert.equal(appRes.ok, true)
+    const searchRes = await svc.queryMemory({ action: 'search', query: 'watertight' })
+    assert.equal(searchRes.matches?.length, 1)
+    assert.equal(searchRes.bots[0].dailyNotes[0].content.includes('verysecretkey12345'), false)
+    assert.equal(searchRes.bots[0].dailyNotes[0].content.includes(REDACTED), true)
+
+    // Substring "2026" must NOT delete "- 2026-01-01: Keep tests green"
+    const subForget = await svc.actMemory({ action: 'forget', botDir: 'alpha-dev', fact: '2026' })
+    assert.equal(subForget.ok, true)
+    const memAfterSub = await fs.readFile(path.join(botA, 'MEMORY.md'), 'utf8')
+    assert.ok(memAfterSub.includes('Keep tests green'), 'exact-line forget must not delete substring matches')
+
+    const forgetRes = await svc.actMemory({ action: 'forget', botDir: 'alpha-dev', fact: 'Verify watertight GLB' })
+    assert.equal(forgetRes.ok, true)
+    const memAfterExact = await fs.readFile(path.join(botA, 'MEMORY.md'), 'utf8')
+    assert.equal(memAfterExact.includes('Verify watertight GLB'), false)
+    assert.ok(memAfterExact.includes('Keep tests green'))
+
+    // Skills create & path-jailed read
+    const skCreate = await svc.actSkill({ action: 'createBotSkill', botDir: 'alpha-dev', skillName: 'radar-scan', markdown: '# Radar Scan' })
+    assert.equal(skCreate.ok, true)
+    const skList = await svc.listSkills('alpha-dev')
+    assert.ok(skList.some((s) => s.name === 'radar-scan' && s.source === 'bot-local'))
+    const badRead = await svc.readSkillFile('/etc/passwd')
+    assert.ok(badRead.error)
+
+    // MCP secret redaction
+    const mcpList = await svc.listMcpServers()
+    const notionMcp = mcpList.find((m) => m.name === 'notion')
+    assert.ok(notionMcp)
+    assert.equal(notionMcp.envRedacted.NOTION_TOKEN, REDACTED)
+
+    // Wiki graceful offline fallback
+    const wikiRes = (await svc.queryWiki({ action: 'tree' }, 'hub-1')) as { available: boolean; reason?: string }
+    assert.equal(wikiRes.available, false)
+    assert.ok(wikiRes.reason)
+
+    // Squad CRUD
+    const { groups } = await svc.discoverLocalBotsAndGroups()
+    let squads = svc.deriveInitialSquads(
+      [{
+        id: 'bot-a', dirName: 'alpha-dev', name: 'alpha-dev', shortName: 'alpha-dev',
+        squadId: '', squadName: '', role: 'delivery', botHost: 'local', primaryHost: 'local',
+        targetHosts: [], agent: 'codex', state: 'idle', chatsCount: 0, workspaceId: null,
+        workspacePath: null, activeDispatchCount: 0, activeSessionTitle: null, activeToolName: null,
+        lastActivityAt: null, needsYouCount: 0, needsYouSummary: null, progressPct: null,
+        blueprintId: 'gundam-assault'
+      }],
+      groups
+    )
+    assert.equal(squads.length, 1)
+    assert.equal(squads[0].name, 'Strike Team')
+
+    const created = svc.applySquadMutation(squads, { action: 'create', name: 'Vanguard', color: 'magenta', blueprintId: 'eva-unit-01' }, 'hybrid')
+    assert.equal(created.ok, true)
+    assert.equal(created.squads.length, 2)
+    squads = created.squads
+    const assigned = svc.applySquadMutation(squads, { action: 'assignBot', squadId: squads[1].id, botId: 'bot-a' }, 'hybrid')
+    assert.equal(assigned.squads[1].botIds.includes('bot-a'), true)
+    assert.equal(assigned.squads[0].botIds.includes('bot-a'), false)
+
+    // Send message uses execFile argv array
+    await svc.sendBotMessage({ botNames: ['alpha-dev'], type: 'handoff', subject: 'Build', body: 'Run tests' })
+    const sendCall = calls.find((c) => c.args.includes('send'))
+    assert.ok(sendCall)
+    assert.deepEqual(sendCall.args.slice(0, 4), ['orchestration', 'send', '--to', 'bot:alpha-dev'])
+
+    await fs.rm(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('performs strict Bot-to-Worker attribution without substring guessing and detects 30m stalls', () => {
+    const dispatchesById = new Map([['disp_1', { bot: 'delivery-bot', dispatchId: 'disp_1' }]])
+    const dispatchesByWorkspace = new Map()
+    const botsByName = new Map([
+      ['alpha', { id: 'b1', workspacePath: '/ws/alpha', workspaceId: 'ws_alpha' }],
+      ['delivery-bot', { id: 'b2', workspacePath: '/ws/del', workspaceId: 'ws_del' }]
+    ])
+
+    // Substring "alpha" in title/workspace must NOT attribute to bot "alpha"
+    const noGuess = attributeWorkerToBot({
+      rawWorker: { id: 'w1', title: 'alpha-experiment', workspace: '/tmp/alpha-work' },
+      dispatchesById,
+      dispatchesByWorkspace,
+      botsByName
+    })
+    assert.equal(noGuess.botName, null)
+
+    // Exact dispatchId match attributes strictly
+    const exact = attributeWorkerToBot({
+      rawWorker: { id: 'w2', dispatchId: 'disp_1', title: 'task' },
+      dispatchesById,
+      dispatchesByWorkspace,
+      botsByName
+    })
+    assert.equal(exact.botName, 'delivery-bot')
+
+    const now = 1_700_000_000_000
+    assert.equal(isWorkerStalled('working', now - 31 * 60 * 1000, now), true)
+    assert.equal(isWorkerStalled('working', now - 5 * 60 * 1000, now), false)
+
+    const feed = diffOpsFeed({
+      prevHosts: [],
+      nextHosts: [],
+      prevWorkers: [],
+      nextWorkers: [{
+        id: 'w2', title: 'Build Core', host: 'local', bot: 'delivery-bot', parentBotWorkspaceId: null,
+        squadId: 'sq1', agent: 'codex', state: 'working', branch: 'main', workspaceId: null,
+        workspacePath: '/tmp', sessionId: null, terminalId: null, dispatchId: 'disp_1',
+        sessionTitle: null, activeToolName: null, lastActivityAt: now - 35 * 60 * 1000,
+        progressPct: null, stalled: true
+      }],
+      prevNeedsYou: [],
+      nextNeedsYou: [],
+      existingFeed: [],
+      now
+    })
+    assert.ok(feed.some((e) => e.message.includes('JOB STARTED')))
+    assert.ok(feed.some((e) => e.message.includes('JOB STALLED')))
+  })
+})
+
+describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => {
+  it('enforces constant-time X-HQ-Token, CSRF Origin/Sec-Fetch-Site, /favicon.ico 204, and serves Sculta GLB', async () => {
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-srv-'))
+    const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+    const runtime = new CyberHq3dRuntime(null, {
+      kernel,
+      cli: async () => null
+    })
+    runtime.wallToken = 'test-secret-token-0123456789abcdef'
+    await runtime.startWallServer(0)
+    await runtime.refreshSnapshot()
+
+    const base = `http://127.0.0.1:${runtime.wallPort}`
+    try {
+      // 1. /favicon.ico -> 204
+      const fav = await fetch(`${base}/favicon.ico`)
+      assert.equal(fav.status, 204)
+
+      // 2. Unauthenticated GET /api/snapshot -> 403
+      const unauth = await fetch(`${base}/api/snapshot`)
+      assert.equal(unauth.status, 403)
+
+      // 3. Authenticated GET /api/snapshot -> 200 JSON
+      const snapRes = await fetch(`${base}/api/snapshot?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(snapRes.status, 200)
+      const snapJson = (await snapRes.json()) as { summary: { defcon: number } }
+      assert.ok(snapJson.summary.defcon >= 1)
+
+      // 4. Authenticated GET /api/models/gundam-command.glb -> 200 valid glTF, unknown model -> 404
+      const glbRes = await fetch(`${base}/api/models/gundam-command.glb?color=%2300f0ff&token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(glbRes.status, 200)
+      const glbBuf = new Uint8Array(await glbRes.arrayBuffer())
+      assertValidGlb(glbBuf)
+
+      const unknownGlb = await fetch(`${base}/api/models/unknown-model.glb?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(unknownGlb.status, 404)
+      const missingCustom = await fetch(`${base}/api/models/custom-missing.glb?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(missingCustom.status, 404)
+
+      // 4b. GET / serves panel.html with security headers
+      const htmlRes = await fetch(`${base}/?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(htmlRes.status, 200)
+      assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY')
+      assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer')
+      assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff')
+      assert.ok(htmlRes.headers.get('content-security-policy')?.includes("default-src 'self'"))
+
+      // 5. Public /assets/app/main.mjs -> 200, path traversal blocked
+      const assetOk = await fetch(`${base}/assets/app/main.mjs`)
+      assert.equal(assetOk.status, 200)
+      const assetEscape = await fetch(`${base}/assets/../../package.json`)
+      assert.notEqual(assetEscape.status, 200)
+
+      // 6. POST /api/theme without X-HQ-Token, with cross-site Origin, or Sec-Fetch-Site: cross-site -> 403
+      const noHdr = await fetch(`${base}/api/theme?token=${encodeURIComponent(runtime.wallToken)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ themeMode: 'eva' })
+      })
+      assert.equal(noHdr.status, 403)
+
+      const crossSite = await fetch(`${base}/api/theme`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-HQ-Token': runtime.wallToken,
+          'Sec-Fetch-Site': 'cross-site'
+        },
+        body: JSON.stringify({ themeMode: 'eva' })
+      })
+      assert.equal(crossSite.status, 403)
+
+      const evilOrigin = await fetch(`${base}/api/theme?token=${encodeURIComponent(runtime.wallToken)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-HQ-Token': runtime.wallToken,
+          Origin: 'http://evil.example.com'
+        },
+        body: JSON.stringify({ themeMode: 'eva' })
+      })
+      assert.equal(evilOrigin.status, 403)
+
+      // 7. Valid loopback mutation -> 200
+      const okPost = await fetch(`${base}/api/theme`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-HQ-Token': runtime.wallToken,
+          'Sec-Fetch-Site': 'same-origin',
+          Origin: `http://127.0.0.1:${runtime.wallPort}`
+        },
+        body: JSON.stringify({ themeMode: 'eva' })
+      })
+      assert.equal(okPost.status, 200)
+      const postJson = (await okPost.json()) as { ok: boolean; themeMode: string }
+      assert.equal(postJson.ok, true)
+      assert.equal(postJson.themeMode, 'eva')
+
+      // 8. saveVideo extension jail & stopWorker strict confirm === true & invalid assignTarget
+      const badVid = (await runtime.handleRpc('hq3d.saveVideo', {
+        base64: Buffer.from('echo pwned').toString('base64'),
+        filename: '../../evil.sh'
+      })) as { saved: boolean; error?: string }
+      assert.equal(badVid.saved, false)
+
+      const dotVid = (await runtime.handleRpc('hq3d.saveVideo', {
+        base64: Buffer.from('echo pwned').toString('base64'),
+        filename: '.bashrc'
+      })) as { saved: boolean; error?: string }
+      assert.equal(dotVid.saved, false)
+
+      const stopStr = (await runtime.handleRpc('hq3d.stopWorker', {
+        dispatchId: 'ctx_1234',
+        confirm: 'false'
+      })) as { ok: boolean }
+      assert.equal(stopStr.ok, false)
+
+      const badAssign = (await runtime.handleRpc('hq3d.compileSculta', {
+        code: 'b = box(1,1,1) | mat("m", color=(0.5,0.5,0.5))',
+        assignTarget: { kind: 'bot', id: 'nonexistent-bot' }
+      })) as { ok: boolean; error?: string }
+      assert.equal(badAssign.ok, false)
+
+      const bpSrc = (await runtime.handleRpc('hq3d.getBlueprintSource', {
+        blueprintId: 'nerv-magi-core'
+      })) as { ok: boolean; code?: string }
+      assert.equal(bpSrc.ok, true)
+      assert.ok(bpSrc.code?.includes('magi_triad'))
+
+      // Direct unit check on isTrustedLoopbackMutation
+      const fakeReq = {
+        socket: { remoteAddress: '10.0.0.5' },
+        headers: { 'x-hq-token': runtime.wallToken }
+      } as unknown as http.IncomingMessage
+      assert.equal(isTrustedLoopbackMutation(fakeReq, runtime.wallToken, runtime.wallPort), false)
+    } finally {
+      await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('unwraps Orca CLI .result envelope, classifies Bots with members:[] as Bots, and enforces CLI flag/validation safety', async () => {
+    // 1. Envelope unwrapping
+    assert.deepEqual(unwrapOrcaCliEnvelope({ id: '1', ok: true, result: { bots: [{ name: 'a' }] } }), {
+      bots: [{ name: 'a' }]
+    })
+    assert.deepEqual(unwrapOrcaCliEnvelope({ bots: [{ name: 'b' }] }), { bots: [{ name: 'b' }] })
+
+    // 2. Bot with members: [] must be Bot (not Group); group-* must be Group
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-botcls-'))
+    await fs.mkdir(path.join(tmpBots, 'real-bot'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'teammate-bot'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'group-ops'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmpBots, 'real-bot', 'bot.json'),
+      JSON.stringify({ id: 'bot-real', name: 'real-bot', members: [] })
+    )
+    await fs.writeFile(
+      path.join(tmpBots, 'teammate-bot', 'bot.json'),
+      JSON.stringify({ id: 'bot-tm', name: 'teammate-bot', members: [{ id: 'human-1' }] })
+    )
+    await fs.writeFile(
+      path.join(tmpBots, 'group-ops', 'bot.json'),
+      JSON.stringify({ id: 'grp-ops', name: 'Ops Group', members: ['real-bot'] })
+    )
+
+    const recordedCalls: Array<{ file: string; args: readonly string[] }> = []
+    const svc = new OrcaKernelService({
+      botsDir: tmpBots,
+      globalSkillsDirs: [],
+      mcpConfigPaths: [],
+      orcaBin: '/usr/local/bin/orca',
+      rexBin: '/usr/local/bin/rex',
+      wikiBin: '/usr/local/bin/llm-wiki',
+      execFn: async (file, args) => {
+        recordedCalls.push({ file, args })
+        if (file === '/usr/local/bin/orca' && args[0] === 'mcp') {
+          return { stdout: '{"id":"req-1","ok":true,"result":{"servers":[{"name":"env-mcp"}]}}', stderr: '' }
+        }
+        return { stdout: '{"results":[]}', stderr: '' }
+      }
+    })
+
+    const { bots, groups } = await svc.discoverLocalBotsAndGroups()
+    assert.equal(bots.length, 2)
+    assert.ok(bots.some((b) => b.name === 'real-bot'))
+    assert.ok(bots.some((b) => b.name === 'teammate-bot'))
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].name, 'Ops Group')
+
+    const unwrappedMcp = (await svc.runOrcaJson(['mcp', 'list', '--json'])) as { servers?: Array<{ name: string }> }
+    assert.equal(unwrappedMcp?.servers?.[0]?.name, 'env-mcp')
+
+    // 3. CLI flag injection & fail-closed checks
+    const badCwd = await svc.handleRexAction({ action: 'launchTerm', cwd: '/tmp/ok;rm -rf /' }, {})
+    assert.equal(badCwd.ok, false)
+
+    const badDec = await svc.handleRexAction(
+      { action: 'sendDecision', blockId: 'blk_1', decision: 'custom', text: '   ' },
+      {}
+    )
+    assert.equal(badDec.ok, false)
+
+    const badAgent = await svc.proposeNewBot({ name: 'good-bot', purpose: 'Test', agent: '--evil-flag' })
+    assert.equal(badAgent.ok, false)
+
+    await svc.queryWiki({ action: 'search', query: '--inject' }, 'hub-1')
+    const wikiCall = recordedCalls.find((c) => c.file === '/usr/local/bin/llm-wiki' && c.args[0] === 'search')
+    assert.ok(wikiCall)
+    assert.ok(wikiCall.args.includes('--'), 'llm-wiki search must separate positional query with --')
+
+    await svc.handleRexAction({ action: 'sendDecision', blockId: 'blk_1', decision: 'approve' }, {})
+    const rexCall = recordedCalls.find((c) => c.file === '/usr/local/bin/rex' && c.args.includes('send'))
+    assert.ok(rexCall)
+    assert.ok(rexCall.args.includes('--'), 'rex send must separate text with --')
+
+    // 4. Rex tokenSavingsPct is null with 0 captures, computed truthfully with captures
+    const noCapOverview = buildRexFleetOverview('on', [{
+      id: 'local', label: 'local', role: 'Local', endpoint: '127.0.0.1', online: true,
+      isControlPlane: true, activeWorkers: 0, totalWorkspaces: 0, specs: '', metrics: null,
+      rex: {
+        available: true, sessionCount: 1, blockCount: 1, latencyMs: 12,
+        restoreTrustedCount: 1, restoreTotalCount: 1, restorePct: 100,
+        oscCounts: { working: 0, blocked: 0, done: 0, error: 0 },
+        blocks: [{ blockId: 'b1', sessionId: 's1', label: 'sh' }]
+      }
+    }], null)
+    assert.equal(noCapOverview?.tokenSavingsPct, null)
+
+    const capOverview = buildRexFleetOverview('on', [{
+      id: 'local', label: 'local', role: 'Local', endpoint: '127.0.0.1', online: true,
+      isControlPlane: true, activeWorkers: 0, totalWorkspaces: 0, specs: '', metrics: null,
+      rex: {
+        available: true, sessionCount: 1, blockCount: 1, latencyMs: 12,
+        restoreTrustedCount: 1, restoreTotalCount: 1, restorePct: 100,
+        oscCounts: { working: 0, blocked: 0, done: 0, error: 0 },
+        blocks: [{ blockId: 'b1', sessionId: 's1', label: 'sh', rawBytes: 1000, tailBytes: 250 }]
+      }
+    }], null)
+    assert.equal(capOverview?.tokenSavingsPct, 75)
+
+    await fs.rm(tmpBots, { recursive: true, force: true })
+  })
+})
+
+describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering, Wiki Auto-Detect & Fail-Closed MCP', () => {
+  it('validates printable Bot names with spaces while rejecting flag injection, shell meta, control chars, and traversal', () => {
+    assert.equal(isValidBotName('HQ Copilot'), true)
+    assert.equal(isValidBotName('Alpha Leader'), true)
+    assert.equal(isValidBotName('Gamma Product'), true)
+    assert.equal(isValidBotName('a'), true)
+
+    assert.equal(isValidBotName(''), false)
+    assert.equal(isValidBotName('   '), false)
+    assert.equal(isValidBotName('-flag-bot'), false)
+    assert.equal(isValidBotName('bot;rm -rf /'), false)
+    assert.equal(isValidBotName('bot$(id)'), false)
+    assert.equal(isValidBotName('foo..bar'), false)
+    assert.equal(isValidBotName('line\nbreak'), false)
+    assert.equal(isValidBotName('HQ Copilot\n'), false)
+    assert.equal(isValidBotName('\tHQ Copilot'), false)
+  })
+
+  it('classifies inferBotRole from name first and preserves Gundam x EVA diversity across group-*-team Squads', () => {
+    assert.equal(inferBotRole('Alpha Leader', 'follows standard-delivery-workflow'), 'leader')
+    assert.equal(inferBotRole('Beta QA', 'supports delivery'), 'qa')
+    assert.equal(inferBotRole('HQ Copilot', 'general assistant'), 'copilot')
+    assert.equal(inferBotRole('Runner Unit', 'Handles delivery and builds'), 'delivery')
+
+    assert.equal(defaultBlueprintForRole('copilot', 'hybrid'), 'gundam-command')
+    assert.equal(defaultBlueprintForRole('leader', 'hybrid'), 'eva-unit-01')
+    assert.equal(defaultBlueprintForRole('delivery', 'hybrid'), 'gundam-assault')
+    assert.equal(defaultBlueprintForRole('qa', 'hybrid'), 'eva-unit-00')
+    assert.equal(defaultBlueprintForRole('product', 'hybrid'), 'orbital-support')
+
+    const makeBot = (id: string, name: string, purpose = ''): BotNodeInfo => {
+      const role = inferBotRole(name, purpose)
+      return {
+        id,
+        dirName: id,
+        name,
+        shortName: name.slice(0, 14),
+        squadId: 'squad-command',
+        squadName: 'Command Wing',
+        role,
+        botHost: 'local',
+        primaryHost: 'local',
+        targetHosts: [],
+        agent: 'codex',
+        state: 'idle',
+        chatsCount: 0,
+        workspaceId: null,
+        workspacePath: null,
+        activeDispatchCount: 0,
+        activeSessionTitle: null,
+        activeToolName: null,
+        lastActivityAt: null,
+        needsYouCount: 0,
+        needsYouSummary: null,
+        progressPct: null,
+        blueprintId: defaultBlueprintForRole(role, 'hybrid')
+      }
+    }
+
+    const bots: BotNodeInfo[] = [
+      makeBot('b1', 'HQ Copilot'),
+      makeBot('b2', 'Ops copilot'),
+      makeBot('b3', 'Alpha Leader', 'follows standard-delivery-workflow'),
+      makeBot('b4', 'Alpha Delivery'),
+      makeBot('b5', 'Beta Delivery', 'delivery bot'),
+      makeBot('b6', 'Gamma Product', 'follows standard-delivery-workflow'),
+      makeBot('b7', 'Delta QA'),
+      makeBot('b8', 'Epsilon Dev'),
+      makeBot('b9', 'Epsilon Release')
+    ]
+
+    const groups = [
+      { dirName: 'group-alpha-team', botId: 'g-alpha', name: 'group-alpha-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-beta-xp-team', botId: 'g-beta', name: 'group-beta-xp-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-gamma-team', botId: 'g-gamma', name: 'group-gamma-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-delta-team', botId: 'g-delta', name: 'group-delta-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-test-empty', botId: 'g-empty', name: 'group-test-empty', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 }
+    ]
+
+    const svc = new OrcaKernelService({ orcaBin: null, rexBin: null, wikiBin: null })
+    const squads = svc.deriveInitialSquads(bots, groups, [], 'hybrid')
+
+    // Empty group-test-empty must be skipped
+    assert.equal(squads.some((s) => s.groupDir === 'group-test-empty'), false)
+    assert.equal(squads.find((s) => s.id === 'squad-command')?.color, 'cyan')
+    assert.equal(squads.find((s) => s.groupDir === 'group-alpha-team')?.name, 'Alpha Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-beta-xp-team')?.name, 'Beta Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-gamma-team')?.name, 'Gamma Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-delta-team')?.name, 'Delta Squad')
+    assert.equal(squads.find((s) => s.id === 'sq-epsilon')?.botIds.length, 2)
+
+    // Distinct colors across Squads
+    const colors = squads.map((s) => s.color)
+    assert.equal(new Set(colors).size, colors.length)
+
+    // Per-role Gundam/EVA diversity preserved when overrideBlueprint is false
+    const applied = svc.applySquadsToBots(bots, squads)
+    assert.equal(applied.find((b) => b.id === 'b1')?.blueprintId, 'gundam-command')
+    assert.equal(applied.find((b) => b.id === 'b3')?.blueprintId, 'eva-unit-01')
+    assert.equal(applied.find((b) => b.id === 'b4')?.blueprintId, 'gundam-assault')
+    assert.equal(applied.find((b) => b.id === 'b7')?.blueprintId, 'eva-unit-00')
+    assert.equal(applied.find((b) => b.id === 'b9')?.blueprintId, 'orbital-support')
+
+    // Explicit manageSquad('setBlueprint') sets overrideBlueprint: true and overrides squad chassis
+    const alphaSq = squads.find((s) => s.groupDir === 'group-alpha-team')!
+    const mut = svc.applySquadMutation(squads, { action: 'setBlueprint', squadId: alphaSq.id, blueprintId: 'eva-unit-00' }, 'hybrid')
+    assert.equal(mut.ok, true)
+    assert.equal(mut.squads.find((s) => s.id === alphaSq.id)?.overrideBlueprint, true)
+    const overridden = svc.applySquadsToBots(bots, mut.squads)
+    assert.equal(overridden.find((b) => b.id === 'b3')?.blueprintId, 'eva-unit-00')
+    assert.equal(overridden.find((b) => b.id === 'b4')?.blueprintId, 'eva-unit-00')
+    // Other squads still keep their per-role diversity
+    assert.equal(overridden.find((b) => b.id === 'b1')?.blueprintId, 'gundam-command')
+  })
+
+  it('prioritizes LLM Wiki Hub over RSI Hub in autoDetectWikiHubId and fails closed on invalid botName in actMcp', async () => {
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r2-'))
+    await fs.mkdir(path.join(tmpBots, 'alpha-bot'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'beta-bot'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmpBots, 'alpha-bot', 'MEMORY.md'),
+      '# Memory\n- RSI Hub: 11111111-1111-1111-1111-111111111111\n',
+      'utf8'
+    )
+    await fs.writeFile(
+      path.join(tmpBots, 'beta-bot', 'MEMORY.md'),
+      '# Memory\n- LLM Wiki Hub: 22222222-2222-2222-2222-222222222222\n',
+      'utf8'
+    )
+
+    const recorded: Array<readonly string[]> = []
+    const svc = new OrcaKernelService({
+      botsDir: tmpBots,
+      globalSkillsDirs: [],
+      mcpConfigPaths: [],
+      orcaBin: '/usr/local/bin/orca',
+      rexBin: null,
+      wikiBin: null,
+      execFn: async (_file, args) => {
+        recorded.push(args)
+        return { stdout: '{}', stderr: '' }
+      }
+    })
+
+    const detected = await svc.autoDetectWikiHubId()
+    assert.equal(detected, '22222222-2222-2222-2222-222222222222')
+
+    // actMcp fails closed on invalid botName
+    const badMcp = await svc.actMcp({ action: 'connect', name: 'notion', botName: '; rm -rf /' })
+    assert.equal(badMcp.ok, false)
+    assert.equal(badMcp.detail, 'Invalid botName')
+    assert.equal(recorded.length, 0)
+
+    // actMcp, openBotChat, and manageItem accept space-separated Bot names via execFile argv
+    const okMcp = await svc.actMcp({ action: 'connect', name: 'notion', botName: 'HQ Copilot' })
+    assert.equal(okMcp.ok, true)
+    assert.deepEqual(recorded[0], ['bot', 'tools', 'connect', '--bot', 'HQ Copilot', '--', 'notion'])
+
+    const okChat = await svc.openBotChat('Alpha Leader')
+    assert.equal(okChat.opened, true)
+    assert.deepEqual(recorded[1], ['bot', 'chats', 'open', '--bot', 'Alpha Leader', '--focus'])
+
+    await fs.rm(tmpBots, { recursive: true, force: true })
+  })
+})

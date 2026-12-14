@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cyber HQ 3D · Mecha Command OS</title>
+  <link rel="stylesheet" href="./assets/app/styles.css" />
+</head>
+<body class="theme-hybrid">
+  <div id="app">
+    <header class="hud-top">
+      <div class="brand">
+        <span class="brand-dot" id="live-dot"></span>
+        <span>CYBER HQ 3D · MECHA COMMAND OS</span>
+        <span class="defcon-badge d5" id="defcon-badge">DEFCON 5</span>
+      </div>
+
+      <div class="hud-group" id="theme-buttons">
+        <button class="btn active" data-theme="hybrid">HYBRID</button>
+        <button class="btn" data-theme="gundam">GUNDAM</button>
+        <button class="btn" data-theme="eva">EVA</button>
+      </div>
+
+      <div class="hud-group" id="cam-buttons">
+        <button class="btn" data-cam="overview" title="[1] Overview">1:ALL</button>
+        <button class="btn" data-cam="hangar" title="[2] Bot Hangar">2:MECHA</button>
+        <button class="btn" data-cam="hosts" title="[3] Host Carriers">3:HOSTS</button>
+        <button class="btn" data-cam="orbit" title="[4] Knowledge Orbit">4:ORBIT</button>
+        <button class="btn" data-cam="tour" title="[5] Cinematic Auto-Tour">5:TOUR</button>
+        <button class="btn" id="btn-focus" title="[F] Focus Selected">F:FOCUS</button>
+      </div>
+
+      <div class="kpi-strip" id="kpi-strip">
+        <span class="kpi-pill">BOTS<strong id="kpi-bots">0/0</strong></span>
+        <span class="kpi-pill">HOSTS<strong id="kpi-hosts">0/0</strong></span>
+        <span class="kpi-pill">PODS<strong id="kpi-pods">0</strong></span>
+        <span class="kpi-pill alert">NEED ME<strong id="kpi-ny">0</strong></span>
+        <span class="kpi-pill">REX<strong id="kpi-rex">OFF</strong></span>
+        <span class="kpi-pill">ORBIT<strong id="kpi-orbit">0</strong></span>
+      </div>
+
+      <div class="hud-group">
+        <button class="btn" id="btn-intent" title="[K] Commander Intent Bar">[K] INTENT</button>
+        <button class="btn" id="btn-rex-modal" title="[W] Rex War Room">[W] REX</button>
+        <button class="btn" id="btn-forge" title="[M] Sculta 3D Forge">[M] FORGE</button>
+        <button class="btn" id="btn-rec">REC 1080P</button>
+        <button class="btn" id="btn-wall">WALL</button>
+        <button class="btn" id="btn-refresh" title="[R] Refresh">[R]</button>
+        <button class="btn" id="btn-toggle-drawer">DRAWER</button>
+      </div>
+    </header>
+
+    <main class="workspace-body">
+      <section class="stage-wrap">
+        <canvas id="scene-canvas"></canvas>
+        <div id="scene-labels"></div>
+        <div class="webgl-fallback" id="webgl-fallback">
+          <div>
+            <h3>WebGL Renderer Unavailable</h3>
+            <p>Running in Tactical Control Mode. All Orca Bot, Squad, Wiki, Memory, Skills, MCP &amp; Sculta Export controls remain fully active.</p>
+          </div>
+        </div>
+        <div class="stage-legend">
+          <span>CORE: NERV MAGI + RAMIEL</span>
+          <span>INNER RING: SQUADS &amp; MECHAS</span>
+          <span>OUTER RING: HOST CARRIERS &amp; PODS</span>
+          <span>Y=+12.5: WIKI · MEMORY · SKILLS · MCP</span>
+        </div>
+      </section>
+
+      <aside class="drawer" id="command-drawer">
+        <nav class="drawer-tabs" id="drawer-tabs">
+          <button class="drawer-tab active" data-tab="inspect">INSPECT &amp; CONTROL</button>
+          <button class="drawer-tab" data-tab="bots">BOTS &amp; TEAMS</button>
+          <button class="drawer-tab" data-tab="wiki">LLM WIKI</button>
+          <button class="drawer-tab" data-tab="memory">MEMORY</button>
+          <button class="drawer-tab" data-tab="skills">SKILLS</button>
+          <button class="drawer-tab" data-tab="mcp">MCP</button>
+          <button class="drawer-tab" data-tab="forge">SCULTA FORGE</button>
+        </nav>
+        <div class="drawer-body" id="drawer-body"></div>
+      </aside>
+    </main>
+
+    <footer class="hud-bottom" id="hud-bottom">
+      <div class="bottom-bar">
+        <span>OPS FEED &amp; ALERT DESK · <span id="selected-label">CORE SELECTED</span></span>
+        <div class="hud-group">
+          <button class="btn" id="btn-toggle-bottom">TOGGLE STRIP</button>
+        </div>
+      </div>
+      <div class="bottom-grid">
+        <div id="ops-feed-list"></div>
+        <div id="alert-desk-list"></div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Commander Intent Modal [K] -->
+  <div class="modal-backdrop" id="intent-modal">
+    <div class="modal-card">
+      <div class="card-title">
+        <span>COMMANDER AI INTENT BAR [K]</span>
+        <button class="btn" id="close-intent">ESC</button>
+      </div>
+      <div class="row">
+        <select class="select" id="intent-target-type" style="width:120px">
+          <option value="auto">AUTO</option>
+          <option value="bot">BOT</option>
+          <option value="host">@HOST PROBE</option>
+        </select>
+        <select class="select" id="intent-target-id" style="flex:1"></select>
+        <select class="select" id="intent-probe-preset" style="width:140px">
+          <option value="health-probe">health-probe (uptime)</option>
+          <option value="gpu-vram">gpu-vram (nvidia-smi)</option>
+          <option value="disk-df">disk-df (df -h)</option>
+          <option value="git-status">git-status</option>
+        </select>
+      </div>
+      <textarea class="textarea" id="intent-text" placeholder="Enter mission instruction or host probe note..."></textarea>
+      <div class="row">
+        <button class="btn ok" id="send-intent">DISPATCH INTENT</button>
+      </div>
+      <pre class="pre-box" id="intent-output" style="display:none"></pre>
+    </div>
+  </div>
+
+  <!-- Rex War Room Modal [W] -->
+  <div class="modal-backdrop" id="rex-modal">
+    <div class="modal-card">
+      <div class="card-title">
+        <span>REX 1.0.1 WAR ROOM &amp; OSC 7501 COCKPIT</span>
+        <button class="btn" id="close-rex">ESC</button>
+      </div>
+      <div id="rex-modal-body"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script type="module" src="./assets/app/main.mjs"></script>
+</body>
+</html>
