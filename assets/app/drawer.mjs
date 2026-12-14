@@ -109,7 +109,15 @@ export class CommandDrawer {
     })
 
     this.bodyEl.addEventListener('input', (e) => {
-      if (e.target && e.target.id) this.dirtyFields.add(e.target.id)
+      const el = e.target
+      if (!el) return
+      const key =
+        el.id ||
+        el.dataset?.dirtyKey ||
+        el.name ||
+        el.getAttribute?.('data-squad-rename') ||
+        el.className
+      if (key) this.dirtyFields.add(key)
     })
   }
 
@@ -141,6 +149,13 @@ export class CommandDrawer {
     this.snap = snap
     if (!this.selection.id && snap?.bots?.length) {
       this.selection = { kind: 'bot', id: snap.bots[0].id, botName: snap.bots[0].name }
+    }
+    if (
+      this.activeTab === 'wiki' &&
+      snap?.config?.llmWikiHubId &&
+      (!this.wikiState.tree || (!this.wikiState.tree.available && this.wikiState.tree.hubId !== snap.config.llmWikiHubId))
+    ) {
+      this.loadTabData('wiki')
     }
     const ae = document.activeElement
     const isEditing = Boolean(
@@ -220,12 +235,24 @@ export class CommandDrawer {
             this.botDetailLoadingId = ''
           }
         }
-      } else if (tab === 'wiki' && !this.wikiState.tree) {
-        this.wikiState.tree = await this.apiRequest('hq3d.wikiQuery', {
-          action: 'tree',
-          hubId: this.snap?.config?.llmWikiHubId
-        })
-        this.render()
+      } else if (tab === 'wiki') {
+        const cfgHub = this.snap?.config?.llmWikiHubId || ''
+        if (!this.wikiState.tree || !this.wikiState.tree.available || (cfgHub && this.wikiState.tree.hubId !== cfgHub)) {
+          try {
+            this.wikiState.tree = await this.apiRequest('hq3d.wikiQuery', {
+              action: 'tree',
+              hubId: cfgHub
+            })
+          } catch (err) {
+            this.wikiState.tree = {
+              available: false,
+              hubId: cfgHub,
+              nodes: [],
+              reason: err?.message || String(err)
+            }
+          }
+          this.render()
+        }
       } else if (tab === 'memory') {
         const res = await this.apiRequest('hq3d.memoryQuery', { action: 'list' })
         this.memoryState.bots = res?.bots || []
@@ -815,6 +842,7 @@ export class CommandDrawer {
           subject: 'Squadron Mission Broadcast',
           body
         })
+        if (res?.ok) this.dirtyFields.clear()
         this.toast(res?.ok ? 'Squadron broadcast sent' : 'Broadcast failed')
       }))
     }

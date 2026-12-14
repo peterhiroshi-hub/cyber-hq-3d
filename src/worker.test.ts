@@ -4,7 +4,8 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { OrcaKernelService } from './orca-kernel.ts'
+import { OrcaKernelService, defaultBlueprintForRole, inferBotRole } from './orca-kernel.ts'
+import type { BotNodeInfo } from './protocol.ts'
 import { SCULTA_BLUEPRINTS, renderBlueprintScript } from './sculta-blueprints.ts'
 import { ScultaKernel, assertValidGlb } from './sculta-engine.ts'
 import {
@@ -13,6 +14,7 @@ import {
   isSafeWorkingDir,
   isTrustedLoopbackMutation,
   isValidBotDir,
+  isValidBotName,
   isValidRexId,
   isValidSkillName,
   isValidSshTarget,
@@ -623,6 +625,170 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
       }
     }], null)
     assert.equal(capOverview?.tokenSavingsPct, 75)
+
+    await fs.rm(tmpBots, { recursive: true, force: true })
+  })
+})
+
+describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering, Wiki Auto-Detect & Fail-Closed MCP', () => {
+  it('validates printable Bot names with spaces while rejecting flag injection, shell meta, and traversal', () => {
+    assert.equal(isValidBotName('MacMini Copilot'), true)
+    assert.equal(isValidBotName('Limfx Peter Leader'), true)
+    assert.equal(isValidBotName('VideoStudio Leader'), true)
+    assert.equal(isValidBotName('a'), true)
+
+    assert.equal(isValidBotName(''), false)
+    assert.equal(isValidBotName('   '), false)
+    assert.equal(isValidBotName('-flag-bot'), false)
+    assert.equal(isValidBotName('bot;rm -rf /'), false)
+    assert.equal(isValidBotName('bot$(id)'), false)
+    assert.equal(isValidBotName('foo..bar'), false)
+    assert.equal(isValidBotName('line\nbreak'), false)
+  })
+
+  it('classifies inferBotRole from name first and preserves Gundam x EVA diversity across group-*-team Squads', () => {
+    assert.equal(inferBotRole('Limfx Peter Leader', 'follows peter-delivery workflow'), 'leader')
+    assert.equal(inferBotRole('Breaker QA', 'supports delivery'), 'qa')
+    assert.equal(inferBotRole('MacMini Copilot', 'general assistant'), 'copilot')
+    assert.equal(inferBotRole('novmuser', 'Handles delivery and builds'), 'delivery')
+
+    assert.equal(defaultBlueprintForRole('copilot', 'hybrid'), 'gundam-command')
+    assert.equal(defaultBlueprintForRole('leader', 'hybrid'), 'eva-unit-01')
+    assert.equal(defaultBlueprintForRole('delivery', 'hybrid'), 'gundam-assault')
+    assert.equal(defaultBlueprintForRole('qa', 'hybrid'), 'eva-unit-00')
+    assert.equal(defaultBlueprintForRole('product', 'hybrid'), 'orbital-support')
+
+    const makeBot = (id: string, name: string, purpose = ''): BotNodeInfo => {
+      const role = inferBotRole(name, purpose)
+      return {
+        id,
+        dirName: id,
+        name,
+        shortName: name.slice(0, 14),
+        squadId: 'squad-command',
+        squadName: 'Command Wing',
+        role,
+        botHost: 'local',
+        primaryHost: 'local',
+        targetHosts: [],
+        agent: 'codex',
+        state: 'idle',
+        chatsCount: 0,
+        workspaceId: null,
+        workspacePath: null,
+        activeDispatchCount: 0,
+        activeSessionTitle: null,
+        activeToolName: null,
+        lastActivityAt: null,
+        needsYouCount: 0,
+        needsYouSummary: null,
+        progressPct: null,
+        blueprintId: defaultBlueprintForRole(role, 'hybrid')
+      }
+    }
+
+    const bots: BotNodeInfo[] = [
+      makeBot('b1', 'MacMini Copilot'),
+      makeBot('b2', 'MacPro copilot'),
+      makeBot('b3', 'Limfx Peter Leader', 'follows peter-delivery'),
+      makeBot('b4', 'Limfx Dev'),
+      makeBot('b5', 'novmuser', 'delivery bot'),
+      makeBot('b6', 'VideoStudio Leader', 'follows peter-delivery'),
+      makeBot('b7', 'Breaker QA'),
+      makeBot('b8', 'Alpha Dev'),
+      makeBot('b9', 'Alpha Release')
+    ]
+
+    const groups = [
+      { dirName: 'group-limfx-team', botId: 'g-limfx', name: 'group-limfx-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-novm-team', botId: 'g-novm', name: 'group-novm-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-videostudio-team', botId: 'g-vs', name: 'group-videostudio-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-breaker-team', botId: 'g-brk', name: 'group-breaker-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-test-empty', botId: 'g-empty', name: 'group-test-empty', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 }
+    ]
+
+    const svc = new OrcaKernelService({ orcaBin: null, rexBin: null, wikiBin: null })
+    const squads = svc.deriveInitialSquads(bots, groups, [], 'hybrid')
+
+    // Empty group-test-empty must be skipped
+    assert.equal(squads.some((s) => s.groupDir === 'group-test-empty'), false)
+    assert.equal(squads.find((s) => s.id === 'squad-command')?.color, 'cyan')
+    assert.equal(squads.find((s) => s.groupDir === 'group-limfx-team')?.name, 'Limfx Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-novm-team')?.name, 'Novmuser Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-videostudio-team')?.name, 'VideoStudio Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-breaker-team')?.name, 'Breaker Squad')
+    assert.equal(squads.find((s) => s.id === 'sq-alpha')?.botIds.length, 2)
+
+    // Distinct colors across Squads
+    const colors = squads.map((s) => s.color)
+    assert.equal(new Set(colors).size, colors.length)
+
+    // Per-role Gundam/EVA diversity preserved when overrideBlueprint is false
+    const applied = svc.applySquadsToBots(bots, squads)
+    assert.equal(applied.find((b) => b.id === 'b1')?.blueprintId, 'gundam-command')
+    assert.equal(applied.find((b) => b.id === 'b3')?.blueprintId, 'eva-unit-01')
+    assert.equal(applied.find((b) => b.id === 'b4')?.blueprintId, 'gundam-assault')
+    assert.equal(applied.find((b) => b.id === 'b7')?.blueprintId, 'eva-unit-00')
+    assert.equal(applied.find((b) => b.id === 'b9')?.blueprintId, 'orbital-support')
+
+    // Explicit manageSquad('setBlueprint') sets overrideBlueprint: true and overrides squad chassis
+    const limfxSq = squads.find((s) => s.groupDir === 'group-limfx-team')!
+    const mut = svc.applySquadMutation(squads, { action: 'setBlueprint', squadId: limfxSq.id, blueprintId: 'eva-unit-00' }, 'hybrid')
+    assert.equal(mut.ok, true)
+    assert.equal(mut.squads.find((s) => s.id === limfxSq.id)?.overrideBlueprint, true)
+    const overridden = svc.applySquadsToBots(bots, mut.squads)
+    assert.equal(overridden.find((b) => b.id === 'b3')?.blueprintId, 'eva-unit-00')
+    assert.equal(overridden.find((b) => b.id === 'b4')?.blueprintId, 'eva-unit-00')
+    // Other squads still keep their per-role diversity
+    assert.equal(overridden.find((b) => b.id === 'b1')?.blueprintId, 'gundam-command')
+  })
+
+  it('prioritizes LLM Wiki Hub over RSI Hub in autoDetectWikiHubId and fails closed on invalid botName in actMcp', async () => {
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r2-'))
+    await fs.mkdir(path.join(tmpBots, 'alpha-bot'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'beta-bot'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmpBots, 'alpha-bot', 'MEMORY.md'),
+      '# Memory\n- RSI Hub: 11111111-1111-1111-1111-111111111111\n',
+      'utf8'
+    )
+    await fs.writeFile(
+      path.join(tmpBots, 'beta-bot', 'MEMORY.md'),
+      '# Memory\n- LLM Wiki Hub: 22222222-2222-2222-2222-222222222222\n',
+      'utf8'
+    )
+
+    const recorded: Array<readonly string[]> = []
+    const svc = new OrcaKernelService({
+      botsDir: tmpBots,
+      globalSkillsDirs: [],
+      mcpConfigPaths: [],
+      orcaBin: '/usr/local/bin/orca',
+      rexBin: null,
+      wikiBin: null,
+      execFn: async (_file, args) => {
+        recorded.push(args)
+        return { stdout: '{}', stderr: '' }
+      }
+    })
+
+    const detected = await svc.autoDetectWikiHubId()
+    assert.equal(detected, '22222222-2222-2222-2222-222222222222')
+
+    // actMcp fails closed on invalid botName
+    const badMcp = await svc.actMcp({ action: 'connect', name: 'notion', botName: '; rm -rf /' })
+    assert.equal(badMcp.ok, false)
+    assert.equal(badMcp.detail, 'Invalid botName')
+    assert.equal(recorded.length, 0)
+
+    // actMcp, openBotChat, and manageItem accept space-separated Bot names via execFile argv
+    const okMcp = await svc.actMcp({ action: 'connect', name: 'notion', botName: 'MacMini Copilot' })
+    assert.equal(okMcp.ok, true)
+    assert.deepEqual(recorded[0], ['bot', 'tools', 'connect', '--bot', 'MacMini Copilot', '--', 'notion'])
+
+    const okChat = await svc.openBotChat('Limfx Peter Leader')
+    assert.equal(okChat.opened, true)
+    assert.deepEqual(recorded[1], ['bot', 'chats', 'open', '--bot', 'Limfx Peter Leader', '--focus'])
 
     await fs.rm(tmpBots, { recursive: true, force: true })
   })

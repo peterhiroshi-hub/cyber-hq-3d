@@ -246,6 +246,7 @@ export interface TeamSquadConfig {
   color: SquadColor
   colorHex: string
   blueprintId: BlueprintId
+  overrideBlueprint?: boolean
   customModelKey?: string | null
   botIds: string[]
   groupDir?: string | null

@@ -136,6 +136,8 @@ export class Scene3D {
     this.flyTarget = null
     this.themeMode = 'hybrid'
     this.lastRenderSig = ''
+    this.currentHostRadius = 26
+    this.hasFramedInitialFleet = false
     this.disposed = false
     this.contextLost = false
 
@@ -159,15 +161,16 @@ export class Scene3D {
 
     this.scene = new THREE.Scene()
     this.camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.2, 300)
-    this.camera.position.set(...CAMERA_PRESETS.overview.pos)
+    const initOv = this.getOverviewPreset()
+    this.camera.position.set(...initOv.pos)
 
     this.controls = new OrbitControls(this.camera, this.canvas)
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.07
-    this.controls.maxDistance = 120
+    this.controls.maxDistance = 140
     this.controls.minDistance = 6
     this.controls.maxPolarAngle = Math.PI * 0.48
-    this.controls.target.set(...CAMERA_PRESETS.overview.target)
+    this.controls.target.set(...initOv.target)
 
     this.raycaster = new THREE.Raycaster()
     this.pointer = new THREE.Vector2(-99, -99)
@@ -311,7 +314,7 @@ export class Scene3D {
     const count = 650
     const pos = new Float32Array(count * 3)
     for (let i = 0; i < count; i++) {
-      const r = 46 + Math.random() * 72
+      const r = 74 + Math.random() * 68
       const theta = Math.random() * Math.PI * 2
       const phi = Math.acos(2 * Math.random() - 1)
       pos[i * 3] = r * Math.sin(phi) * Math.cos(theta)
@@ -320,7 +323,7 @@ export class Scene3D {
     }
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-    this.starMat = new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.28, transparent: true, opacity: 0.78 })
+    this.starMat = new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.16, transparent: true, opacity: 0.78 })
     this.scene.add(new THREE.Points(geo, this.starMat))
   }
 
@@ -418,13 +421,21 @@ export class Scene3D {
     this.starMat.color.setHex(d.gridA)
   }
 
+  getOverviewPreset() {
+    const r = this.currentHostRadius || 26
+    return {
+      pos: [0, Math.round(r * 0.96), Math.round(r * 1.72)],
+      target: [0, 2.2, 0]
+    }
+  }
+
   setCameraPreset(preset) {
     if (preset === 'tour') {
       this.tourActive = !this.tourActive
       return this.tourActive
     }
     this.tourActive = false
-    const p = CAMERA_PRESETS[preset]
+    const p = preset === 'overview' ? this.getOverviewPreset() : CAMERA_PRESETS[preset]
     if (!p) return false
     this.flyTarget = {
       pos: new THREE.Vector3(...p.pos),
@@ -597,8 +608,20 @@ export class Scene3D {
 
     const botRadius = Math.max(14, (orderedBots.length * 4.4) / (2 * Math.PI))
     const hostRadius = Math.max(26, botRadius + 12)
+    this.currentHostRadius = hostRadius
     this.gridUniforms.uBotRadius.value = botRadius
     this.gridUniforms.uHostRadius.value = hostRadius
+    if (this.controls) {
+      this.controls.maxDistance = Math.max(140, Math.round(hostRadius * 3.5))
+    }
+    if (!this.hasFramedInitialFleet && (orderedBots.length > 0 || (snap.hosts || []).length > 0)) {
+      this.hasFramedInitialFleet = true
+      const ov = this.getOverviewPreset()
+      this.camera.position.set(...ov.pos)
+      this.controls.target.set(...ov.target)
+      this.controls.update()
+      this.flyTarget = null
+    }
 
     // Squad sector floor arcs
     const totalBots = Math.max(1, orderedBots.length)
@@ -762,7 +785,22 @@ export class Scene3D {
       this.labelEntries.push(hostLbl)
       this.hostLabelEntries.set(host.id, hostLbl)
 
-      const hostWorkers = (snap.workers || []).filter((w) => w.host === host.id).slice(0, 10)
+      const workerPriority = (state) => {
+        if (state === 'working') return 3
+        if (state === 'permission') return 2
+        if (state === 'failed') return 1
+        return 0
+      }
+      const hostWorkers = (snap.workers || [])
+        .filter((w) => w.host === host.id)
+        .slice()
+        .sort((a, b) => {
+          const pa = workerPriority(a.state)
+          const pb = workerPriority(b.state)
+          if (pa !== pb) return pb - pa
+          return (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
+        })
+        .slice(0, 10)
       hostWorkers.forEach((w, wIdx) => {
         const wa = angle + (wIdx - (hostWorkers.length - 1) / 2) * 0.22
         const wr = hostRadius - 4.2
@@ -827,7 +865,7 @@ export class Scene3D {
         blueprintId: 'wiki-spire',
         colorHex: '#38bdf8',
         label: `LLM WIKI · ${ko?.wiki?.available ? 'ONLINE' : 'OFFLINE'}`,
-        angle: 0
+        angle: Math.PI * 0.25
       },
       {
         id: 'memory',
@@ -835,7 +873,7 @@ export class Scene3D {
         blueprintId: 'memory-cube',
         colorHex: '#a77bff',
         label: `MEMORY · ${ko?.memory?.totalLines ?? 0}L (${ko?.memory?.botCount ?? 0} BOTS)`,
-        angle: Math.PI * 0.5
+        angle: Math.PI * 0.75
       },
       {
         id: 'skills',
@@ -843,7 +881,7 @@ export class Scene3D {
         blueprintId: 'skill-cartridge',
         colorHex: '#10b981',
         label: `SKILLS · ${(ko?.skills?.installedCount ?? 0) + (ko?.skills?.globalCount ?? 0) + (ko?.skills?.perBotCount ?? 0)}`,
-        angle: Math.PI
+        angle: Math.PI * 1.25
       },
       {
         id: 'mcp',
@@ -851,7 +889,7 @@ export class Scene3D {
         blueprintId: 'mcp-pylon',
         colorHex: '#f59e0b',
         label: `MCP GRID · ${(ko?.mcp?.globalCount ?? 0) + (ko?.mcp?.perBotCount ?? 0)}`,
-        angle: Math.PI * 1.5
+        angle: Math.PI * 1.75
       }
     ]
 
@@ -1036,12 +1074,13 @@ export class Scene3D {
 
     if (this.tourActive) {
       this.tourAngle += dt * 0.22
+      const tourR = Math.max(40, Math.round(this.currentHostRadius * 1.45))
       this.camera.position.set(
-        Math.cos(this.tourAngle) * 40,
-        22 + Math.sin(this.tourAngle * 0.7) * 5,
-        Math.sin(this.tourAngle) * 40
+        Math.cos(this.tourAngle) * tourR,
+        Math.round(this.currentHostRadius * 0.85) + Math.sin(this.tourAngle * 0.7) * 5,
+        Math.sin(this.tourAngle) * tourR
       )
-      this.controls.target.set(0, 2.5, 0)
+      this.controls.target.set(0, 2.2, 0)
     } else if (this.flyTarget) {
       this.camera.position.lerp(this.flyTarget.pos, 0.1)
       this.controls.target.lerp(this.flyTarget.target, 0.1)

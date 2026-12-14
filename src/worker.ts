@@ -45,6 +45,7 @@ import {
 import {
   constantTimeTokenEqual,
   isTrustedLoopbackMutation,
+  isValidBotName,
   isValidEntityId,
   redactSecrets,
   resolvePathInJail,
@@ -391,7 +392,7 @@ export class CyberHq3dRuntime {
     const rawNeedsYouEntries: Array<{ raw: RawNeedsYouItem; host: HostId; fallbackBot?: string }> = []
 
     // Poll ALL local bot dispatches & needs-you queues with bounded concurrency
-    const localBotNames = [...mergedBotsMap.keys()].filter((n) => isValidEntityId(n))
+    const localBotNames = [...mergedBotsMap.keys()].filter((n) => isValidBotName(n))
     await mapConcurrentBounded(localBotNames, 6, async (botName) => {
       const [workRes, nyRes] = await Promise.all([
         this.cli(['bot', 'work', 'list', '--bot', botName, '--json'], 2500),

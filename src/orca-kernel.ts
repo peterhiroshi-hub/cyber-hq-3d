@@ -38,6 +38,7 @@ import {
   containsUnredactedSecret,
   isSafeWorkingDir,
   isValidBotDir,
+  isValidBotName,
   isValidEntityId,
   isValidRexId,
   isValidSkillName,
@@ -92,15 +93,21 @@ export function resolveSquadHex(color?: SquadColor | string | null): string {
   return (SQUAD_COLOR_HEX as Record<string, string>)[c.toLowerCase()] || '#00f0ff'
 }
 
-export function inferBotRole(name: string, purpose = ''): BotRole {
-  const s = `${name} ${purpose}`.toLowerCase()
+function matchBotRoleText(text: string): BotRole {
+  const s = text.toLowerCase()
   if (/copilot|chief|commander|hq|orchestrator/.test(s)) return 'copilot'
   if (/lead|leader|architect|captain/.test(s)) return 'leader'
   if (/qa|test|verify|audit|review/.test(s)) return 'qa'
   if (/release|deploy|ship|ops/.test(s)) return 'release'
-  if (/product|prd|design|growth|pm/.test(s)) return 'product'
+  if (/product|prd|design|growth|\bpm\b/.test(s)) return 'product'
   if (/dev|deliver|build|forge|eng|code/.test(s)) return 'delivery'
   return 'other'
+}
+
+export function inferBotRole(name: string, purpose = ''): BotRole {
+  const fromName = matchBotRoleText(name)
+  if (fromName !== 'other') return fromName
+  return matchBotRoleText(purpose)
 }
 
 export function defaultBlueprintForRole(role: BotRole, themeMode: 'hybrid' | 'gundam' | 'eva' = 'hybrid'): BlueprintId {
@@ -116,8 +123,9 @@ export function defaultBlueprintForRole(role: BotRole, themeMode: 'hybrid' | 'gu
   }
   switch (role) {
     case 'copilot':
-    case 'leader':
       return 'gundam-command'
+    case 'leader':
+      return 'eva-unit-01'
     case 'delivery':
       return 'gundam-assault'
     case 'qa':
@@ -126,7 +134,7 @@ export function defaultBlueprintForRole(role: BotRole, themeMode: 'hybrid' | 'gu
     case 'release':
       return 'orbital-support'
     default:
-      return 'eva-unit-01'
+      return 'gundam-command'
   }
 }
 
@@ -232,21 +240,29 @@ export class OrcaKernelService {
     }
   }
 
-  async resolveWikiHubId(configuredHubId?: string): Promise<string> {
-    const direct = String(configuredHubId || '').trim()
-    if (direct && isValidEntityId(direct)) return direct
-    const envHub = String(process.env.LLM_WIKI_HUB_ID || '').trim()
-    if (envHub && isValidEntityId(envHub)) return envHub
+  async autoDetectWikiHubId(): Promise<string> {
+    let nonRsiHub = ''
+    let rsiHub = ''
     try {
-      const entries = await fs.readdir(this.botsDir)
+      const entries = (await fs.readdir(this.botsDir)).sort()
       for (const dirName of entries) {
         if (!isValidBotDir(dirName)) continue
         try {
           const mp = await resolvePathInJail(this.botsDir, dirName, 'MEMORY.md')
           const content = await fs.readFile(mp, 'utf8')
-          const match = content.match(/\bhub\b[^\n]*?\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i)
-          if (match && match[1] && isValidEntityId(match[1])) {
-            return match[1]
+          for (const line of content.split(/\r?\n/)) {
+            const uuidMatch = line.match(/\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i)
+            if (!uuidMatch || !uuidMatch[1] || !isValidEntityId(uuidMatch[1])) continue
+            const candidate = uuidMatch[1]
+            const isRsi = /\brsi\b/i.test(line)
+            const hasWiki = /llm[\s-]*wiki/i.test(line) || (/\bwiki\b/i.test(line) && /\bhub\b/i.test(line))
+            if (hasWiki && !isRsi) {
+              return candidate
+            }
+            if (/\bhub\b/i.test(line)) {
+              if (!isRsi && !nonRsiHub) nonRsiHub = candidate
+              else if (isRsi && !rsiHub) rsiHub = candidate
+            }
           }
         } catch {
           // skip unreadable MEMORY.md
@@ -255,7 +271,15 @@ export class OrcaKernelService {
     } catch {
       // botsDir may not exist
     }
-    return ''
+    return nonRsiHub || rsiHub
+  }
+
+  async resolveWikiHubId(configuredHubId?: string): Promise<string> {
+    const direct = String(configuredHubId || '').trim()
+    if (direct && isValidEntityId(direct)) return direct
+    const envHub = String(process.env.LLM_WIKI_HUB_ID || '').trim()
+    if (envHub && isValidEntityId(envHub)) return envHub
+    return this.autoDetectWikiHubId()
   }
 
   async discoverLocalBotsAndGroups(): Promise<{ bots: LocalBotRecord[]; groups: LocalBotRecord[] }> {
@@ -372,6 +396,7 @@ export class OrcaKernelService {
             color: 'cyan',
             colorHex: SQUAD_COLOR_HEX.cyan,
             blueprintId: defaultBlueprintForRole('copilot', themeMode),
+            overrideBlueprint: false,
             botIds: []
           }
           cleaned.push(defaultSquad)
@@ -381,65 +406,144 @@ export class OrcaKernelService {
       return cleaned
     }
 
-    const squads: TeamSquadConfig[] = []
     const assigned = new Set<string>()
+    const groupSeeds: Array<{
+      id: string
+      name: string
+      blueprintId: BlueprintId
+      botIds: string[]
+      groupDir: string
+      purpose: string | null
+      memberCount: number
+    }> = []
 
-    groups.forEach((g, idx) => {
-      const color = SQUAD_COLOR_ORDER[idx % SQUAD_COLOR_ORDER.length]
-      const matchedBotIds: string[] = []
+    const capitalizeFirst = (word: string) => (word ? word.charAt(0).toUpperCase() + word.slice(1) : '')
+
+    for (const g of groups) {
+      const groupToken = g.dirName
+        .replace(/^group-/i, '')
+        .replace(/-(?:xp-)?team$|-squad$/i, '')
+        .toLowerCase()
+
+      const matchedBots: BotNodeInfo[] = []
       for (const m of g.members) {
         const hit = bots.find((b) => b.name === m || b.id === m || b.dirName === m)
         if (hit && !assigned.has(hit.id)) {
-          matchedBotIds.push(hit.id)
+          matchedBots.push(hit)
           assigned.add(hit.id)
         }
       }
-      squads.push({
+
+      if (groupToken.length >= 2) {
+        for (const b of bots) {
+          if (assigned.has(b.id)) continue
+          const firstWord = (b.name.trim().split(/[\s-]+/)[0] || '').toLowerCase()
+          if (firstWord && (firstWord === groupToken || firstWord.startsWith(groupToken))) {
+            matchedBots.push(b)
+            assigned.add(b.id)
+          }
+        }
+      }
+
+      // Skip empty 0-member placeholder/test group folders during auto-seeding
+      if (matchedBots.length === 0) continue
+
+      const hasFriendlyName =
+        Boolean(g.name) &&
+        g.name !== g.dirName &&
+        !/^group-/i.test(g.name) &&
+        !/-team$/i.test(g.name)
+
+      let displayName = g.name
+      if (!hasFriendlyName) {
+        const rawFirstWords = matchedBots
+          .map((b) => b.name.trim().split(/[\s-]+/)[0] || '')
+          .filter(Boolean)
+        const lowerFirstWords = new Set(rawFirstWords.map((w) => w.toLowerCase()))
+        const tokenLabel =
+          lowerFirstWords.size === 1 && rawFirstWords[0]
+            ? capitalizeFirst(rawFirstWords[0])
+            : capitalizeFirst(groupToken)
+        displayName = `${tokenLabel} Squad`
+      }
+
+      groupSeeds.push({
         id: `sq-${g.dirName}`,
-        name: g.name,
-        color,
-        colorHex: SQUAD_COLOR_HEX[color],
-        blueprintId: defaultBlueprintForRole(inferBotRole(g.name, g.purpose), themeMode),
-        botIds: matchedBotIds,
+        name: displayName,
+        blueprintId: defaultBlueprintForRole(inferBotRole(displayName, g.purpose), themeMode),
+        botIds: matchedBots.map((b) => b.id),
         groupDir: g.dirName,
         purpose: g.purpose || null,
-        memberCount: g.members.length
+        memberCount: matchedBots.length
       })
-    })
-
-    // Cluster remaining bots by prefix before '-' or default wing
-    const remaining = bots.filter((b) => !assigned.has(b.id))
-    const byPrefix = new Map<string, BotNodeInfo[]>()
-    for (const b of remaining) {
-      const dash = b.name.indexOf('-')
-      const prefix = dash > 1 ? b.name.slice(0, dash) : 'command'
-      const list = byPrefix.get(prefix) || []
-      list.push(b)
-      byPrefix.set(prefix, list)
     }
 
-    for (const [prefix, list] of byPrefix.entries()) {
-      const idx = squads.length
-      const color = SQUAD_COLOR_ORDER[idx % SQUAD_COLOR_ORDER.length]
-      const title = prefix === 'command' ? 'Command Wing' : `${prefix.toUpperCase()} Squadron`
-      squads.push({
-        id: `sq-${prefix.toLowerCase().replace(/[^a-z0-9_-]/g, '')}`,
+    // Cluster remaining bots by role (copilot -> Command Wing) and multi-bot prefix (space or hyphen)
+    const remaining = bots.filter((b) => !assigned.has(b.id))
+    const commandBots: BotNodeInfo[] = []
+    const byPrefix = new Map<string, BotNodeInfo[]>()
+
+    for (const b of remaining) {
+      if (b.role === 'copilot') {
+        commandBots.push(b)
+        continue
+      }
+      const rawFirst = b.name.trim().split(/[\s-]+/)[0] || ''
+      const key = rawFirst.toLowerCase()
+      if (!key) {
+        commandBots.push(b)
+        continue
+      }
+      const list = byPrefix.get(key) || []
+      list.push(b)
+      byPrefix.set(key, list)
+    }
+
+    const prefixSeeds: Array<{
+      id: string
+      name: string
+      blueprintId: BlueprintId
+      botIds: string[]
+    }> = []
+
+    for (const [key, list] of byPrefix.entries()) {
+      if (list.length < 2) {
+        commandBots.push(...list)
+        continue
+      }
+      const rawToken = list[0].name.trim().split(/[\s-]+/)[0] || key
+      const title = `${capitalizeFirst(rawToken)} Squad`
+      prefixSeeds.push({
+        id: `sq-${key.replace(/[^a-z0-9_-]/g, '')}`,
         name: title,
-        color,
-        colorHex: SQUAD_COLOR_HEX[color],
         blueprintId: defaultBlueprintForRole(list[0]?.role || 'delivery', themeMode),
         botIds: list.map((b) => b.id)
       })
     }
 
-    if (squads.length === 0) {
+    const squads: TeamSquadConfig[] = []
+    const hasCommandWing = commandBots.length > 0 || (groupSeeds.length === 0 && prefixSeeds.length === 0)
+    if (hasCommandWing) {
       squads.push({
         id: 'squad-command',
         name: 'Command Wing',
         color: 'cyan',
         colorHex: SQUAD_COLOR_HEX.cyan,
         blueprintId: defaultBlueprintForRole('copilot', themeMode),
-        botIds: []
+        overrideBlueprint: false,
+        botIds: commandBots.map((b) => b.id)
+      })
+    }
+
+    const colorOffset = hasCommandWing ? 1 : 0
+    for (const seed of [...groupSeeds, ...prefixSeeds]) {
+      const idx = squads.length === 0 ? 0 : squads.length - (hasCommandWing ? 1 : 0) + colorOffset
+      const color = SQUAD_COLOR_ORDER[idx % SQUAD_COLOR_ORDER.length]
+      squads.push({
+        ...seed,
+        color,
+        colorHex: SQUAD_COLOR_HEX[color],
+        overrideBlueprint: false
       })
     }
 
@@ -460,7 +564,7 @@ export class OrcaKernelService {
         ...b,
         squadId: sq.id,
         squadName: sq.name,
-        blueprintId: sq.blueprintId,
+        blueprintId: sq.overrideBlueprint === true ? sq.blueprintId : b.blueprintId,
         customModelKey: sq.customModelKey || b.customModelKey || null
       }
     })
@@ -553,10 +657,10 @@ export class OrcaKernelService {
     }
 
     const [chatsRaw, itemsRaw, connRaw, toolsRaw] = await Promise.all([
-      isValidEntityId(bot.name) ? this.runOrcaJson(['bot', 'chats', '--bot', bot.name, '--json']) : null,
-      isValidEntityId(bot.name) ? this.runOrcaJson(['bot', 'item', 'list', '--bot', bot.name, '--json']) : null,
-      isValidEntityId(bot.name) ? this.runOrcaJson(['bot', 'connectors', '--bot', bot.name, '--json']) : null,
-      isValidEntityId(bot.name) ? this.runOrcaJson(['bot', 'tools', '--bot', bot.name, '--json']) : null
+      isValidBotName(bot.name) ? this.runOrcaJson(['bot', 'chats', '--bot', bot.name.trim(), '--json']) : null,
+      isValidBotName(bot.name) ? this.runOrcaJson(['bot', 'item', 'list', '--bot', bot.name.trim(), '--json']) : null,
+      isValidBotName(bot.name) ? this.runOrcaJson(['bot', 'connectors', '--bot', bot.name.trim(), '--json']) : null,
+      isValidBotName(bot.name) ? this.runOrcaJson(['bot', 'tools', '--bot', bot.name.trim(), '--json']) : null
     ])
 
     const chats: BotChatPreview[] = Array.isArray((chatsRaw as { chats?: unknown })?.chats)
@@ -669,22 +773,23 @@ export class OrcaKernelService {
     const kind = params.type === 'question' ? 'question' : 'handoff'
     const receipts: Array<{ bot: string; ok: boolean; detail: string }> = []
     for (const botName of params.botNames) {
-      if (!isValidEntityId(botName)) {
+      if (!isValidBotName(botName)) {
         receipts.push({ bot: botName, ok: false, detail: 'Invalid bot name' })
         continue
       }
+      const cleanBot = botName.trim()
       const res = await this.runOrcaText([
         'orchestration',
         'send',
         '--to',
-        `bot:${botName}`,
+        `bot:${cleanBot}`,
         '--type',
         kind,
         `--subject=${subject}`,
         `--body=${body}`
       ])
       receipts.push({
-        bot: botName,
+        bot: cleanBot,
         ok: res.ok,
         detail: res.ok ? redactSecrets(res.stdout.trim()) || 'Sent' : redactSecrets(res.stderr) || 'Failed'
       })
@@ -700,8 +805,8 @@ export class OrcaKernelService {
   }): Promise<{ ok: boolean; detail: string }> {
     const name = sanitizeSingleLineInput(params.name, 64)
     const purpose = sanitizeSingleLineInput(params.purpose, 240)
-    if (!name || !isValidEntityId(name)) {
-      return { ok: false, detail: 'Invalid bot name (use alphanumeric, -, _, .)' }
+    if (!name || !isValidBotName(name)) {
+      return { ok: false, detail: 'Invalid bot name' }
     }
     if (!purpose) {
       return { ok: false, detail: 'Purpose is required' }
@@ -727,7 +832,7 @@ export class OrcaKernelService {
   }
 
   async openBotChat(botName: string, chatId?: string): Promise<{ opened: boolean; detail: string }> {
-    if (!isValidEntityId(botName)) return { opened: false, detail: 'Invalid bot name' }
+    if (!isValidBotName(botName)) return { opened: false, detail: 'Invalid bot name' }
     if (chatId !== undefined && chatId !== '' && !isValidEntityId(chatId)) {
       return { opened: false, detail: 'Invalid chatId' }
     }
@@ -738,7 +843,7 @@ export class OrcaKernelService {
   }
 
   async manageItem(input: ManageItemInput): Promise<{ ok: boolean; detail: string }> {
-    if (input.botName !== undefined && input.botName !== '' && !isValidEntityId(input.botName)) {
+    if (input.botName !== undefined && input.botName !== '' && !isValidBotName(input.botName)) {
       return { ok: false, detail: 'Invalid botName' }
     }
     const args = ['bot', 'item']
@@ -828,7 +933,9 @@ export class OrcaKernelService {
         const blueprintId = input.blueprintId && isValidBlueprintId(input.blueprintId)
           ? input.blueprintId
           : defaultBlueprintForRole('delivery', themeMode)
-        const botIds = Array.isArray(input.botIds) ? input.botIds.filter((b) => isValidEntityId(b)) : []
+        const botIds = Array.isArray(input.botIds)
+          ? input.botIds.filter((b) => isValidEntityId(b) || isValidBotName(b))
+          : []
         for (const sq of next) {
           sq.botIds = sq.botIds.filter((idVal) => !botIds.includes(idVal))
         }
@@ -838,6 +945,7 @@ export class OrcaKernelService {
           color,
           colorHex: resolveSquadHex(color),
           blueprintId,
+          overrideBlueprint: false,
           botIds
         })
         return { ok: true, squads: next, detail: `Created Squad ${name}` }
@@ -863,12 +971,15 @@ export class OrcaKernelService {
           return { ok: false, squads, detail: 'Invalid Squad or blueprint' }
         }
         sq.blueprintId = input.blueprintId
+        sq.overrideBlueprint = true
         sq.customModelKey = input.customModelKey || null
         return { ok: true, squads: next, detail: `Assigned ${input.blueprintId} to ${sq.name}` }
       }
       case 'assignBot': {
         const sq = next.find((s) => s.id === input.squadId)
-        if (!sq || !isValidEntityId(input.botId)) return { ok: false, squads, detail: 'Invalid Squad or Bot' }
+        if (!sq || (!isValidEntityId(input.botId) && !isValidBotName(input.botId))) {
+          return { ok: false, squads, detail: 'Invalid Squad or Bot' }
+        }
         for (const s of next) s.botIds = s.botIds.filter((b) => b !== input.botId)
         sq.botIds.push(input.botId)
         return { ok: true, squads: next, detail: `Assigned ${input.botId} to ${sq.name}` }
@@ -996,7 +1107,7 @@ export class OrcaKernelService {
         if (input.targetType === 'bot' || (input.targetType === 'auto' && input.botName)) {
           const botName = input.botName || ''
           const intent = sanitizeSingleLineInput(input.intent, 500)
-          if (!botName || !isValidEntityId(botName) || !intent) {
+          if (!botName || !isValidBotName(botName) || !intent) {
             return { ok: false, detail: 'Valid bot name and intent required' }
           }
           const sent = await this.sendBotMessage({
@@ -1056,8 +1167,23 @@ export class OrcaKernelService {
           return { available: false, hubId: '', nodes: [], reason: 'Invalid Hub UUID' } satisfies WikiHubSnapshot
         }
         const { stdout } = await this.execFn(wikiBin, ['tree', '--json', '--', rawHub], 6000)
-        const parsed = JSON.parse(stdout) as { children?: WikiTreeNode[]; nodes?: WikiTreeNode[] }
-        const nodes = parsed.nodes || parsed.children || (Array.isArray(parsed) ? (parsed as WikiTreeNode[]) : [])
+        const parsed = JSON.parse(stdout) as {
+          ok?: boolean
+          error?: string
+          reason?: string
+          children?: WikiTreeNode[]
+          nodes?: WikiTreeNode[]
+          tree?: WikiTreeNode[]
+        }
+        if (parsed && !Array.isArray(parsed) && (parsed.ok === false || parsed.error)) {
+          return {
+            available: false,
+            hubId: rawHub,
+            nodes: [],
+            reason: redactSecrets(String(parsed.error || parsed.reason || 'llm-wiki tree unavailable'))
+          } satisfies WikiHubSnapshot
+        }
+        const nodes = parsed.nodes || parsed.children || parsed.tree || (Array.isArray(parsed) ? (parsed as WikiTreeNode[]) : [])
         return { available: true, hubId: rawHub, nodes } satisfies WikiHubSnapshot
       }
       if (input.action === 'read') {
@@ -1087,11 +1213,17 @@ export class OrcaKernelService {
         return { available: true, results }
       }
     } catch (err: unknown) {
+      const errObj = err as { message?: string; stderr?: string }
+      const msg = errObj?.message || String(err)
+      const stderr = typeof errObj?.stderr === 'string' && errObj.stderr.trim() && !msg.includes(errObj.stderr.trim())
+        ? `${msg}: ${errObj.stderr.trim()}`
+        : msg
+      const hubForErr = input.action === 'tree' && input.hubId ? input.hubId.trim() : resolvedDefault
       return {
         available: false,
-        hubId: resolvedDefault,
+        hubId: hubForErr,
         nodes: [],
-        reason: redactSecrets(err instanceof Error ? err.message : String(err))
+        reason: redactSecrets(stderr)
       }
     }
     return { available: false, hubId: resolvedDefault, nodes: [], reason: 'Unsupported query' }
@@ -1265,12 +1397,12 @@ export class OrcaKernelService {
         try {
           const bjPath = await resolvePathInJail(this.botsDir, input.botDir, 'bot.json')
           const bj = JSON.parse(await fs.readFile(bjPath, 'utf8')) as { name?: string }
-          if (bj?.name && isValidEntityId(bj.name)) botName = bj.name
+          if (bj?.name && isValidBotName(bj.name)) botName = bj.name
         } catch {
           // fallback to botDir
         }
         const forgetArgs = ['bot', 'memory', 'forget', `--fact=${fact}`]
-        if (isValidEntityId(botName)) forgetArgs.push('--bot', botName)
+        if (isValidBotName(botName)) forgetArgs.push('--bot', botName.trim())
         const cliRes = await this.runOrcaText(forgetArgs)
         return {
           ok: cliRes.ok,
@@ -1443,9 +1575,10 @@ export class OrcaKernelService {
       })
     }
 
-    if (botName && isValidEntityId(botName)) {
-      const botRaw = await this.runOrcaJson(['bot', 'tools', '--bot', botName, '--json'])
-      out.push(...parseBotToolsPayload(botRaw, botName))
+    if (botName && isValidBotName(botName)) {
+      const cleanBot = botName.trim()
+      const botRaw = await this.runOrcaJson(['bot', 'tools', '--bot', cleanBot, '--json'])
+      out.push(...parseBotToolsPayload(botRaw, cleanBot))
     }
 
     // Sanitized local client MCP files (all env values and headers strictly redacted)
@@ -1495,7 +1628,10 @@ export class OrcaKernelService {
   async actMcp(input: McpActionInput): Promise<{ ok: boolean; detail: string }> {
     const name = sanitizeSingleLineInput(input.name, 64)
     if (!name || !isValidEntityId(name)) return { ok: false, detail: 'Invalid MCP tool name' }
-    const botArgs = input.botName && isValidEntityId(input.botName) ? ['--bot', input.botName.trim()] : []
+    if (input.botName !== undefined && input.botName !== '' && !isValidBotName(input.botName)) {
+      return { ok: false, detail: 'Invalid botName' }
+    }
+    const botArgs = input.botName && input.botName.trim() ? ['--bot', input.botName.trim()] : []
     switch (input.action) {
       case 'add': {
         const target = sanitizeSingleLineInput(input.target, 300)

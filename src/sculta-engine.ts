@@ -139,6 +139,17 @@ export function assertValidGlb(glb: Uint8Array): void {
   }
 }
 
+function normalizeScultaScript(code: string): string {
+  const normalizedCode = String(code || '').trim()
+  if (!normalizedCode) {
+    throw new Error('Sculta-Pipe script cannot be empty')
+  }
+  if (normalizedCode.length > 64 * 1024) {
+    throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
+  }
+  return normalizedCode
+}
+
 export class ScultaKernel {
   private readonly rootDir: string
   private enginePromise: Promise<RawScultaEngine> | null = null
@@ -208,16 +219,7 @@ export class ScultaKernel {
   ): Promise<ScultaCompileResponse> {
     const strict = options.strict !== false
     const scene = options.scene !== false
-    const normalizedCode = String(code || '').trim()
-    if (!normalizedCode) {
-      throw new Error('Sculta-Pipe script cannot be empty')
-    }
-    if (normalizedCode.length > 64 * 1024) {
-      throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
-    }
-    if (normalizedCode.length > 64 * 1024) {
-      throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
-    }
+    const normalizedCode = normalizeScultaScript(code)
     const sha256 = crypto
       .createHash('sha256')
       .update(`${strict ? '1' : '0'}|${scene ? '1' : '0'}|${normalizedCode}`)
@@ -293,13 +295,7 @@ export class ScultaKernel {
     options: { strict?: boolean; size?: number; view?: string } = {}
   ): Promise<ScultaExportResponse> {
     const strict = options.strict !== false
-    const normalizedCode = String(code || '').trim()
-    if (!normalizedCode) {
-      throw new Error('Sculta-Pipe script cannot be empty')
-    }
-    if (normalizedCode.length > 64 * 1024) {
-      throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
-    }
+    const normalizedCode = normalizeScultaScript(code)
     const t0 = performance.now()
     const engine = await this.getEngine()
     const sess = engine.createSession()

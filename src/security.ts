@@ -11,6 +11,7 @@ const BOT_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const ID_TOKEN_RE = /^[A-Za-z0-9._:-]{2,128}$/
 const SHELL_META_RE = /[\0\r\n;|&$`<>\\!{}()[\]*?~#]/
+const CONTROL_CHAR_RE = /[\0\r\n\t\x01-\x1f\x7f]/
 
 export function isValidRexId(value: unknown): value is string {
   if (typeof value !== 'string') return false
@@ -50,6 +51,17 @@ export function isValidEntityId(value: unknown): value is string {
   if (typeof value !== 'string') return false
   const s = value.trim()
   return ID_TOKEN_RE.test(s) && !s.includes('..') && !s.startsWith('-')
+}
+
+export function isValidBotName(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const s = value.trim()
+  if (s.length < 1 || s.length > 96) return false
+  if (CONTROL_CHAR_RE.test(s)) return false
+  if (SHELL_META_RE.test(s)) return false
+  if (s.startsWith('-')) return false
+  if (s.includes('..')) return false
+  return true
 }
 
 export function sanitizeSingleLineInput(value: unknown, maxLen = 400): string {
