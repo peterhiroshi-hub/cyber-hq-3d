@@ -1,0 +1,1305 @@
+import * as crypto from 'node:crypto'
+import * as fs from 'node:fs/promises'
+import * as http from 'node:http'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type {
+  BotDetailInfo,
+  BotNodeInfo,
+  HostId,
+  HostNodeInfo,
+  Hq3dSnapshot,
+  HqOpsFeedEntry,
+  ManageItemInput,
+  ManageSquadInput,
+  McpActionInput,
+  McpQueryInput,
+  MemoryActionInput,
+  MemoryQueryInput,
+  NeedsYouItem,
+  RexActionInput,
+  RexIntegrationMode,
+  SkillsActionInput,
+  SkillsQueryInput,
+  TeamSquadConfig,
+  ThemeDoctrine,
+  WikiActionInput,
+  WikiQueryInput,
+  WorkerNodeInfo
+} from './protocol.ts'
+import {
+  SCULTA_BLUEPRINTS,
+  isValidBlueprintId,
+  renderBlueprintScript,
+  type BlueprintId
+} from './sculta-blueprints.ts'
+import { ScultaKernel, type ScultaExportFormat } from './sculta-engine.ts'
+import {
+  OrcaKernelService,
+  defaultBlueprintForRole,
+  inferBotRole,
+  resolveSquadHex
+} from './orca-kernel.ts'
+import {
+  constantTimeTokenEqual,
+  isTrustedLoopbackMutation,
+  isValidEntityId,
+  redactSecrets,
+  resolvePathInJail,
+  sanitizeSingleLineInput
+} from './security.ts'
+import {
+  attributeWorkerToBot,
+  buildRexFleetOverview,
+  collectHostRexTelemetry,
+  collectLocalMetrics,
+  collectRemoteMetrics,
+  collectRsiEvalMetrics,
+  createDefaultCliRunner,
+  diffOpsFeed,
+  execFileAsync,
+  extractEndpointHost,
+  fetchHubRelaySnapshot,
+  isWorkerStalled,
+  normalizeWorkerState,
+  parseHubRelays,
+  parseKeyValueMap,
+  parseTimestampMs,
+  resolveBin,
+  type CliRunner,
+  type RawBot,
+  type RawBotDispatch,
+  type RawEnv,
+  type RawNeedsYouItem,
+  type RawWorker,
+  type RawWorktreePs,
+  type TelemetrySettings
+} from './telemetry.ts'
+
+const STORAGE_SQUADS_KEY = 'hq3d.squads.v1'
+const STORAGE_THEME_KEY = 'hq3d.themeMode.v1'
+const STORAGE_MODELS_KEY = 'hq3d.customModels.v1'
+const STORAGE_BOT_MODELS_KEY = 'hq3d.botModels.v1'
+const STORAGE_WALL_TOKEN_KEY = 'hq3d.wallToken.v1'
+
+const DEFAULT_WIKI_HUB_ID = '42f84fec-0de0-8181-a385-f5016ffc4af3'
+const DEFAULT_WALL_PORT = 19779
+
+interface StoredCustomModel {
+  key: string
+  name: string
+  code: string
+  updatedAt: number
+}
+
+function resolvePluginRoot(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  return path.resolve(here, '..')
+}
+
+function computeDefcon(
+  onlineHosts: number,
+  totalHosts: number,
+  needsYouCount: number,
+  failedOrStalled: number
+): 1 | 2 | 3 | 4 | 5 {
+  if (totalHosts > 0 && onlineHosts === 0) return 1
+  if (failedOrStalled > 0) return 2
+  if (needsYouCount >= 3) return 2
+  if (needsYouCount > 0) return 3
+  if (onlineHosts < totalHosts) return 4
+  return 5
+}
+
+function readJsonBody(req: http.IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      total += buf.byteLength
+      if (total > maxBytes) {
+        req.destroy()
+        reject(new Error('Payload too large'))
+        return
+      }
+      chunks.push(buf)
+    })
+    req.on('end', () => {
+      if (total === 0) {
+        resolve({})
+        return
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        resolve((parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>)
+      } catch {
+        reject(new Error('Invalid JSON body'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+const MIME_MAP: Record<string, string> = {
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.gz': 'application/gzip',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8'
+}
+
+export interface RuntimeDeps {
+  pluginRoot?: string
+  sculta?: ScultaKernel
+  kernel?: OrcaKernelService
+  cli?: CliRunner
+}
+
+export class CyberHq3dRuntime {
+  readonly pluginRoot: string
+  readonly sculta: ScultaKernel
+  readonly kernel: OrcaKernelService
+  readonly cli: CliRunner
+  private readonly orca: OrcaWorkerApi | null
+
+  latestSnapshot: Hq3dSnapshot | null = null
+  private opsFeed: HqOpsFeedEntry[] = []
+  private prevHosts: HostNodeInfo[] = []
+  private prevWorkers: WorkerNodeInfo[] = []
+  private prevNeedsYou: NeedsYouItem[] = []
+
+  private squads: TeamSquadConfig[] = []
+  private themeMode: ThemeDoctrine = 'hybrid'
+  private customModels = new Map<string, StoredCustomModel>()
+  private botModelOverrides = new Map<string, { blueprintId?: BlueprintId; customModelKey?: string | null }>()
+
+  wallToken = ''
+  wallPort = DEFAULT_WALL_PORT
+  wallUrl: string | null = null
+  private wallServer: http.Server | null = null
+  private sseClients = new Set<http.ServerResponse>()
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private disposed = false
+  private refreshInFlight: Promise<Hq3dSnapshot> | null = null
+
+  constructor(orca: OrcaWorkerApi | null, deps: RuntimeDeps = {}) {
+    this.orca = orca
+    this.pluginRoot = deps.pluginRoot || resolvePluginRoot()
+    this.sculta = deps.sculta || new ScultaKernel(this.pluginRoot)
+    this.kernel = deps.kernel || new OrcaKernelService()
+    this.cli = deps.cli || createDefaultCliRunner()
+  }
+
+  async loadPersistedState(): Promise<void> {
+    if (!this.orca?.storage) {
+      this.wallToken = this.wallToken || crypto.randomBytes(24).toString('hex')
+      return
+    }
+    const [rawSquads, rawTheme, rawModels, rawBotModels, rawToken] = await Promise.all([
+      this.orca.storage.get<TeamSquadConfig[]>(STORAGE_SQUADS_KEY).catch(() => undefined),
+      this.orca.storage.get<ThemeDoctrine>(STORAGE_THEME_KEY).catch(() => undefined),
+      this.orca.storage.get<StoredCustomModel[]>(STORAGE_MODELS_KEY).catch(() => undefined),
+      this.orca.storage.get<Record<string, { blueprintId?: BlueprintId; customModelKey?: string | null }>>(STORAGE_BOT_MODELS_KEY).catch(() => undefined),
+      this.orca.storage.get<string>(STORAGE_WALL_TOKEN_KEY).catch(() => undefined)
+    ])
+    if (Array.isArray(rawSquads)) this.squads = rawSquads
+    if (rawTheme === 'hybrid' || rawTheme === 'gundam' || rawTheme === 'eva') this.themeMode = rawTheme
+    if (Array.isArray(rawModels)) {
+      for (const m of rawModels) {
+        if (m && m.key && m.code) this.customModels.set(m.key, m)
+      }
+    }
+    if (rawBotModels && typeof rawBotModels === 'object') {
+      for (const [k, v] of Object.entries(rawBotModels)) {
+        if (v) this.botModelOverrides.set(k, v)
+      }
+    }
+    if (typeof rawToken === 'string' && rawToken.length >= 16) {
+      this.wallToken = rawToken
+    } else {
+      this.wallToken = crypto.randomBytes(24).toString('hex')
+      await this.orca.storage.set(STORAGE_WALL_TOKEN_KEY, this.wallToken).catch(() => undefined)
+    }
+  }
+
+  private async saveSquads(next: TeamSquadConfig[]): Promise<void> {
+    this.squads = next
+    await this.orca?.storage?.set(STORAGE_SQUADS_KEY, next).catch(() => undefined)
+  }
+
+  private async saveCustomModels(): Promise<void> {
+    await this.orca?.storage?.set(STORAGE_MODELS_KEY, [...this.customModels.values()]).catch(() => undefined)
+  }
+
+  private async saveBotOverrides(): Promise<void> {
+    const obj: Record<string, { blueprintId?: BlueprintId; customModelKey?: string | null }> = {}
+    for (const [k, v] of this.botModelOverrides.entries()) obj[k] = v
+    await this.orca?.storage?.set(STORAGE_BOT_MODELS_KEY, obj).catch(() => undefined)
+  }
+
+  async readSettings(): Promise<TelemetrySettings> {
+    const getSetting = async <T>(key: string, fallback: T): Promise<T> => {
+      try {
+        const val = await this.orca?.settings?.get<T>(key)
+        return val === undefined || val === null ? fallback : val
+      } catch {
+        return fallback
+      }
+    }
+    const [controlEnvironment, sshRaw, relaysRaw, pollRaw, rexRaw, wikiHub, themeRaw, wallPortRaw] =
+      await Promise.all([
+        getSetting('controlEnvironment', ''),
+        getSetting('sshTargets', ''),
+        getSetting('hubRelays', ''),
+        getSetting('pollIntervalSec', 5),
+        getSetting('rexIntegration', 'auto'),
+        getSetting('llmWikiHubId', DEFAULT_WIKI_HUB_ID),
+        getSetting('defaultThemeMode', 'hybrid'),
+        getSetting('wallPort', DEFAULT_WALL_PORT)
+      ])
+
+    const rexMode: RexIntegrationMode = rexRaw === 'on' || rexRaw === 'off' ? rexRaw : 'auto'
+    const defaultThemeMode: ThemeDoctrine =
+      themeRaw === 'gundam' || themeRaw === 'eva' ? themeRaw : 'hybrid'
+    const pollIntervalSec = Math.max(3, Math.min(120, Number(pollRaw) || 5))
+    const wallPort = Math.max(1024, Math.min(65535, Number(wallPortRaw) || DEFAULT_WALL_PORT))
+
+    if (!this.orca?.storage && !this.themeMode) {
+      this.themeMode = defaultThemeMode
+    }
+
+    return {
+      controlEnvironment: String(controlEnvironment || '').trim(),
+      sshTargets: parseKeyValueMap(sshRaw),
+      hubRelays: parseHubRelays(relaysRaw),
+      pollIntervalSec,
+      rexIntegration: rexMode,
+      llmWikiHubId: String(wikiHub || DEFAULT_WIKI_HUB_ID).trim() || DEFAULT_WIKI_HUB_ID,
+      defaultThemeMode,
+      wallPort
+    }
+  }
+
+  async refreshSnapshot(): Promise<Hq3dSnapshot> {
+    if (this.refreshInFlight) return this.refreshInFlight
+    this.refreshInFlight = this.collectSnapshotImpl().finally(() => {
+      this.refreshInFlight = null
+    })
+    return this.refreshInFlight
+  }
+
+  private async collectSnapshotImpl(): Promise<Hq3dSnapshot> {
+    const cfg = await this.readSettings()
+    const [envsRes, localBotsRes, localBotsFs, localPsRes, localWorkersRes, localMetrics, rexBin, rsiEval] =
+      await Promise.all([
+        this.cli(['environment', 'list', '--json']),
+        cfg.controlEnvironment
+          ? this.cli(['bot', 'list', '--environment', cfg.controlEnvironment, '--json'])
+          : this.cli(['bot', 'list', '--json']),
+        this.kernel.discoverLocalBotsAndGroups(),
+        this.cli(['worktree', 'ps', '--since', '7d', '--json']),
+        this.cli(['orchestration', 'worker-list', '--json']),
+        collectLocalMetrics(),
+        cfg.rexIntegration === 'off' ? Promise.resolve(null) : resolveBin('rex'),
+        collectRsiEvalMetrics()
+      ])
+
+    const rawEnvs: RawEnv[] = Array.isArray((envsRes as { environments?: unknown })?.environments)
+      ? ((envsRes as { environments: RawEnv[] }).environments)
+      : []
+
+    let controlHostId: HostId = cfg.controlEnvironment || 'local'
+    let cliBots: RawBot[] = Array.isArray((localBotsRes as { bots?: unknown })?.bots)
+      ? ((localBotsRes as { bots: RawBot[] }).bots)
+      : []
+
+    if (!cfg.controlEnvironment && cliBots.length === 0 && rawEnvs.length > 0) {
+      const envProbes = await Promise.all(
+        rawEnvs.map(async (env) => {
+          const envName = env.name || env.id || ''
+          if (!envName) return { envName: '', bots: [] as RawBot[] }
+          const r = await this.cli(['bot', 'list', '--environment', envName, '--json'])
+          const bots = Array.isArray((r as { bots?: unknown })?.bots) ? ((r as { bots: RawBot[] }).bots) : []
+          return { envName, bots }
+        })
+      )
+      const hit = envProbes.find((p) => p.bots.length > 0)
+      if (hit) {
+        controlHostId = hit.envName
+        cliBots = hit.bots
+      }
+    }
+
+    // Merge filesystem bots + Orca CLI bots
+    const mergedBotsMap = new Map<string, { fs?: (typeof localBotsFs.bots)[number]; cli?: RawBot }>()
+    for (const fb of localBotsFs.bots) {
+      mergedBotsMap.set(fb.name, { fs: fb })
+    }
+    for (const cb of cliBots) {
+      const name = cb.name || cb.id || ''
+      if (!name) continue
+      const existing = mergedBotsMap.get(name) || {}
+      existing.cli = cb
+      mergedBotsMap.set(name, existing)
+    }
+
+    const dispatchesById = new Map<string, RawBotDispatch>()
+    const dispatchesByWorkspace = new Map<string, RawBotDispatch>()
+    const ingestDispatch = (d: RawBotDispatch) => {
+      if (!d?.bot) return
+      if (d.dispatchId) dispatchesById.set(d.dispatchId, d)
+      if (d.workspace) dispatchesByWorkspace.set(d.workspace, d)
+    }
+
+    const rawNeedsYouEntries: Array<{ raw: RawNeedsYouItem; host: HostId; fallbackBot?: string }> = []
+
+    // Poll local bot dispatches & needs-you queues
+    const localBotNames = [...mergedBotsMap.keys()].filter((n) => isValidEntityId(n)).slice(0, 24)
+    await Promise.all(
+      localBotNames.map(async (botName) => {
+        const [workRes, nyRes] = await Promise.all([
+          this.cli(['bot', 'work', 'list', '--bot', botName, '--json'], 2500),
+          this.cli(['bot', 'item', 'list', '--bot', botName, '--status', 'needs-you', '--json'], 2500)
+        ])
+        const workItems = Array.isArray((workRes as { items?: unknown })?.items)
+          ? ((workRes as { items: Array<Record<string, unknown>> }).items)
+          : []
+        for (const it of workItems.slice(0, 20)) {
+          ingestDispatch({
+            bot: botName,
+            dispatchId: typeof it.dispatchId === 'string' ? it.dispatchId : null,
+            workspace: typeof it.workspace === 'string' ? it.workspace : null,
+            server: typeof it.server === 'string' ? it.server : null,
+            title: typeof it.title === 'string' ? it.title : null,
+            state: typeof it.state === 'string' ? it.state : null,
+            startedAt: typeof it.startedAt === 'number' ? it.startedAt : null
+          })
+        }
+        const nyItems = Array.isArray((nyRes as { items?: unknown })?.items)
+          ? ((nyRes as { items: RawNeedsYouItem[] }).items)
+          : []
+        for (const ny of nyItems) {
+          rawNeedsYouEntries.push({ raw: ny, host: controlHostId, fallbackBot: botName })
+        }
+      })
+    )
+
+    // Build Host nodes (local + paired remote environments)
+    const hosts: HostNodeInfo[] = []
+    const localRex =
+      cfg.rexIntegration === 'off'
+        ? null
+        : await collectHostRexTelemetry({ hostId: 'local', isLocal: true, rexBin })
+    const localPs: RawWorktreePs[] = Array.isArray((localPsRes as { worktrees?: unknown })?.worktrees)
+      ? ((localPsRes as { worktrees: RawWorktreePs[] }).worktrees)
+      : []
+    const localWorkersRaw: RawWorker[] = Array.isArray((localWorkersRes as { workers?: unknown })?.workers)
+      ? ((localWorkersRes as { workers: RawWorker[] }).workers)
+      : []
+
+    hosts.push({
+      id: 'local',
+      label: os.hostname() || 'local',
+      role: controlHostId === 'local' ? 'Control Plane + Compute' : 'Local Workstation',
+      endpoint: '127.0.0.1',
+      online: true,
+      isControlPlane: controlHostId === 'local',
+      activeWorkers: 0,
+      totalWorkspaces: localPs.length,
+      specs: `${localMetrics.cores || os.cpus().length} cores · ${localMetrics.ramTotalGb} GiB RAM${localMetrics.gpu ? ` · ${localMetrics.gpu.name}` : ''}`,
+      metrics: localMetrics,
+      rex: localRex
+    })
+
+    const remoteRawWorkers: Array<{ hostId: HostId; workers: RawWorker[]; ps: RawWorktreePs[] }> = [
+      { hostId: 'local', workers: localWorkersRaw, ps: localPs }
+    ]
+
+    await Promise.all(
+      rawEnvs.map(async (env) => {
+        const envName = env.name || env.id || ''
+        if (!envName) return
+        const endpointHost = extractEndpointHost(env.endpoints?.[0]?.endpoint)
+        const sshTarget = cfg.sshTargets[envName] || cfg.sshTargets[envName.toLowerCase()] || ''
+        const relay = cfg.hubRelays[envName] || cfg.hubRelays[envName.toLowerCase()] || null
+        const [wRes, psRes, relaySnap, sshMetrics, remoteRex] = await Promise.all([
+          this.cli(['orchestration', 'worker-list', '--environment', envName, '--json']),
+          this.cli(['worktree', 'ps', '--environment', envName, '--since', '7d', '--json']),
+          relay ? fetchHubRelaySnapshot(relay.baseUrl, relay.token) : Promise.resolve(null),
+          sshTarget ? collectRemoteMetrics(sshTarget) : Promise.resolve(null),
+          cfg.rexIntegration === 'off'
+            ? Promise.resolve(null)
+            : collectHostRexTelemetry({
+                hostId: envName,
+                isLocal: false,
+                rexHostLabel: envName,
+                sshTarget: sshTarget || null,
+                rexBin
+              })
+        ])
+        if (relaySnap?.host?.dispatches) {
+          for (const d of relaySnap.host.dispatches) ingestDispatch(d)
+        }
+        if (relaySnap?.host?.needsYou) {
+          for (const ny of relaySnap.host.needsYou) rawNeedsYouEntries.push({ raw: ny, host: envName })
+        }
+        const workers = Array.isArray((wRes as { workers?: unknown })?.workers)
+          ? ((wRes as { workers: RawWorker[] }).workers)
+          : []
+        const ps = Array.isArray((psRes as { worktrees?: unknown })?.worktrees)
+          ? ((psRes as { worktrees: RawWorktreePs[] }).worktrees)
+          : relaySnap?.host?.worktrees || []
+        const metrics = relaySnap?.host?.metrics ?? sshMetrics
+        const online = Boolean(wRes !== null || psRes !== null || relaySnap !== null || metrics !== null)
+        hosts.push({
+          id: envName,
+          label: envName,
+          role: controlHostId === envName ? 'Control Plane + Compute' : 'Paired Compute Host',
+          endpoint: endpointHost || sshTarget || envName,
+          online,
+          isControlPlane: controlHostId === envName,
+          activeWorkers: 0,
+          totalWorkspaces: ps.length,
+          specs: metrics
+            ? `${metrics.cores || '?'} cores · ${metrics.ramTotalGb || '?'} GiB RAM${metrics.gpu ? ` · ${metrics.gpu.name}` : ''}`
+            : online
+              ? 'Paired Orca Host'
+              : 'Offline',
+          metrics,
+          rex: relaySnap?.host?.rex ?? remoteRex
+        })
+        remoteRawWorkers.push({ hostId: envName, workers, ps })
+      })
+    )
+
+    // Build initial Bot nodes
+    let bots: BotNodeInfo[] = [...mergedBotsMap.entries()].map(([name, rec]) => {
+      const id = rec.cli?.id || rec.fs?.botId || name
+      const dirName = rec.fs?.dirName || name
+      const role = inferBotRole(name, rec.cli?.purpose || rec.fs?.purpose || '')
+      const override = this.botModelOverrides.get(id) || this.botModelOverrides.get(name)
+      const blueprintId = override?.blueprintId && isValidBlueprintId(override.blueprintId)
+        ? override.blueprintId
+        : defaultBlueprintForRole(role, this.themeMode)
+      return {
+        id,
+        dirName,
+        name,
+        shortName: name.slice(0, 14),
+        squadId: 'squad-command',
+        squadName: 'Command Wing',
+        role,
+        botHost: rec.cli?.server || controlHostId,
+        primaryHost: rec.cli?.server || controlHostId,
+        targetHosts: [],
+        agent: rec.cli?.agent || rec.fs?.agent || 'codex',
+        state: rec.cli?.status === 'working' ? 'working' : rec.cli?.status === 'paused' ? 'paused' : 'idle',
+        chatsCount: Number(rec.cli?.chatsCount ?? 0),
+        workspaceId: rec.cli?.workspaceId || null,
+        workspacePath: rec.cli?.workspacePath || null,
+        activeDispatchCount: 0,
+        activeSessionTitle: null,
+        activeToolName: null,
+        lastActivityAt: null,
+        needsYouCount: 0,
+        needsYouSummary: null,
+        progressPct: null,
+        blueprintId,
+        customModelKey: override?.customModelKey ?? null
+      }
+    })
+
+    // Seed / synchronize Squads from groups + persisted layout
+    const derivedSquads = this.kernel.deriveInitialSquads(bots, localBotsFs.groups, this.squads, this.themeMode)
+    if (this.squads.length === 0 && derivedSquads.length > 0) {
+      await this.saveSquads(derivedSquads)
+    } else {
+      this.squads = derivedSquads
+    }
+    bots = this.kernel.applySquadsToBots(bots, this.squads)
+
+    // Re-apply per-bot explicit blueprint override if set
+    bots = bots.map((b) => {
+      const ov = this.botModelOverrides.get(b.id) || this.botModelOverrides.get(b.name)
+      if (!ov) return b
+      return {
+        ...b,
+        blueprintId: ov.blueprintId && isValidBlueprintId(ov.blueprintId) ? ov.blueprintId : b.blueprintId,
+        customModelKey: ov.customModelKey !== undefined ? ov.customModelKey : b.customModelKey
+      }
+    })
+
+    const botsByName = new Map(bots.map((b) => [b.name, { id: b.id, workspacePath: b.workspacePath, workspaceId: b.workspaceId }]))
+
+    // Build Workers with strict attribution
+    const workers: WorkerNodeInfo[] = []
+    const now = Date.now()
+    for (const bundle of remoteRawWorkers) {
+      const psByWs = new Map<string, RawWorktreePs>()
+      for (const p of bundle.ps) {
+        if (p.worktreeId) psByWs.set(p.worktreeId, p)
+        if (p.workspaceId) psByWs.set(p.workspaceId, p)
+        if (p.path) psByWs.set(p.path, p)
+      }
+      for (const rw of bundle.workers) {
+        const attr = attributeWorkerToBot({
+          rawWorker: rw,
+          dispatchesById,
+          dispatchesByWorkspace,
+          botsByName
+        })
+        const botNode = attr.botName ? bots.find((b) => b.name === attr.botName) : undefined
+        const wsKey = rw.workspaceId || rw.workspace || rw.workspacePath || ''
+        const ps = wsKey ? psByWs.get(wsKey) : undefined
+        const agentRow = ps?.agents?.[0]
+        const state = normalizeWorkerState(rw.state || agentRow?.state, rw.liveness)
+        const lastActivityAt = parseTimestampMs(rw.lastActivityAt ?? agentRow?.lastActivityAt ?? ps?.lastActivityAt)
+        const id = rw.id || rw.dispatchId || `${bundle.hostId}:${wsKey || workers.length}`
+        workers.push({
+          id,
+          title: rw.title || ps?.title || rw.branch || 'Worker',
+          host: bundle.hostId,
+          bot: attr.botName,
+          parentBotWorkspaceId: attr.parentBotWorkspaceId,
+          squadId: botNode?.squadId || 'squad-command',
+          agent: rw.agent || agentRow?.agent || 'codex',
+          state,
+          branch: rw.branch || ps?.branch || null,
+          workspaceId: rw.workspaceId || ps?.worktreeId || null,
+          workspacePath: rw.workspacePath || rw.workspace || ps?.path || '',
+          sessionId: rw.sessionId || agentRow?.sessionId || null,
+          terminalId: rw.terminalId || agentRow?.terminalId || null,
+          dispatchId: rw.dispatchId || null,
+          sessionTitle: agentRow?.title || ps?.comment || null,
+          activeToolName: agentRow?.toolName || null,
+          lastActivityAt,
+          progressPct: null,
+          stalled: isWorkerStalled(state, lastActivityAt, now)
+        })
+      }
+    }
+
+    // Needs You normalization
+    const needsYou: NeedsYouItem[] = []
+    const seenNy = new Set<string>()
+    for (const entry of rawNeedsYouEntries) {
+      const r = entry.raw
+      const botName = r.owner?.name || r.bot || entry.fallbackBot || 'bot'
+      const id = String(r.id || r.uid || `${botName}:${r.number || needsYou.length}`)
+      if (seenNy.has(id)) continue
+      seenNy.add(id)
+      const q =
+        typeof r.question === 'string'
+          ? redactSecrets(r.question)
+          : r.question
+            ? redactSecrets(String(r.question.text || r.question.gist || ''))
+            : null
+      needsYou.push({
+        id,
+        kind: 'item',
+        number: typeof r.number === 'number' ? r.number : null,
+        bot: botName,
+        botId: r.owner?.botId || r.botId || null,
+        host: entry.host,
+        title: redactSecrets(String(r.title || 'Pending decision')),
+        question: q,
+        replyCount: Number(r.replyCount || 0),
+        chatId: r.chatId || null,
+        chatTitle: r.chatTitle || null,
+        workspaceId: r.workspaceId || null,
+        workspacePath: r.workspacePath || null,
+        terminalId: r.terminalId || null,
+        updatedAt: parseTimestampMs(r.updatedAt)
+      })
+    }
+
+    // Update host & bot live counts
+    for (const h of hosts) {
+      h.activeWorkers = workers.filter((w) => w.host === h.id && (w.state === 'working' || w.state === 'permission')).length
+    }
+    for (const b of bots) {
+      const ownWorkers = workers.filter((w) => w.bot === b.name)
+      const activeW = ownWorkers.filter((w) => w.state === 'working' || w.state === 'permission')
+      b.activeDispatchCount = activeW.length
+      if (activeW.length > 0) b.state = 'working'
+      b.targetHosts = [...new Set(ownWorkers.map((w) => w.host))]
+      b.activeSessionTitle = activeW[0]?.sessionTitle || activeW[0]?.title || null
+      b.activeToolName = activeW[0]?.activeToolName || null
+      const ownNy = needsYou.filter((ny) => ny.bot === b.name)
+      b.needsYouCount = ownNy.length
+      b.needsYouSummary = ownNy[0]?.title || null
+    }
+
+    this.opsFeed = diffOpsFeed({
+      prevHosts: this.prevHosts,
+      nextHosts: hosts,
+      prevWorkers: this.prevWorkers,
+      nextWorkers: workers,
+      prevNeedsYou: this.prevNeedsYou,
+      nextNeedsYou: needsYou,
+      existingFeed: this.opsFeed,
+      now
+    })
+    this.prevHosts = hosts
+    this.prevWorkers = workers
+    this.prevNeedsYou = needsYou
+
+    const knowledgeOrbit = await this.kernel.buildKnowledgeOrbitSummary(cfg.llmWikiHubId)
+    const rex = buildRexFleetOverview(cfg.rexIntegration, hosts, rsiEval)
+
+    const onlineHosts = hosts.filter((h) => h.online).length
+    const activeWorkers = workers.filter((w) => w.state === 'working' || w.state === 'permission').length
+    const workingBots = bots.filter((b) => b.state === 'working').length
+    const failedOrStalled = workers.filter((w) => w.state === 'failed' || w.stalled).length
+
+    const snap: Hq3dSnapshot = {
+      generatedAt: now,
+      controlHostId,
+      controlHostLabel: hosts.find((h) => h.id === controlHostId)?.label || controlHostId,
+      themeMode: this.themeMode,
+      hosts,
+      bots,
+      squads: this.squads,
+      workers,
+      needsYou,
+      opsFeed: this.opsFeed,
+      rex,
+      rsiEval,
+      knowledgeOrbit,
+      blueprints: SCULTA_BLUEPRINTS,
+      customModels: [...this.customModels.values()].map((m) => ({
+        key: m.key,
+        name: m.name,
+        updatedAt: m.updatedAt
+      })),
+      config: {
+        wallUrl: this.wallUrl,
+        llmWikiHubId: cfg.llmWikiHubId,
+        pollIntervalSec: cfg.pollIntervalSec,
+        rexMode: cfg.rexIntegration
+      },
+      summary: {
+        totalBots: bots.length,
+        workingBots,
+        onlineHosts,
+        totalHosts: hosts.length,
+        activeWorkers,
+        needsYouCount: needsYou.length,
+        defcon: computeDefcon(onlineHosts, hosts.length, needsYou.length, failedOrStalled)
+      }
+    }
+
+    this.latestSnapshot = snap
+    this.broadcastSnapshot(snap)
+    return snap
+  }
+
+  private broadcastSnapshot(snap: Hq3dSnapshot): void {
+    this.orca?.panels?.post('hq3d.snapshot', snap)
+    this.orca?.statusBar?.update('hq3d-status', {
+      text: `HQ3D · D${snap.summary.defcon} · ${snap.summary.workingBots}/${snap.summary.totalBots} MECHA`,
+      tooltip: `Cyber HQ 3D: ${snap.summary.activeWorkers} active workers, ${snap.summary.needsYouCount} needs you`
+    })
+    const data = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`
+    for (const res of this.sseClients) {
+      if (res.destroyed || res.writableEnded) {
+        this.sseClients.delete(res)
+        continue
+      }
+      res.write(data)
+    }
+  }
+
+  async getModelGlbBytes(input: {
+    blueprintId?: string
+    customModelKey?: string
+    colorHex?: string
+  }): Promise<{
+    glb: Uint8Array
+    invariants: Awaited<ReturnType<ScultaKernel['compileScriptToGlb']>>['invariants']
+    diagnostics: Awaited<ReturnType<ScultaKernel['compileScriptToGlb']>>['diagnostics']
+    durationMs: number
+    sha256: string
+    cached: boolean
+  }> {
+    if (input.customModelKey && this.customModels.has(input.customModelKey)) {
+      const m = this.customModels.get(input.customModelKey)!
+      const compiled = await this.sculta.compileScriptToGlb(m.code, { strict: true, name: m.key })
+      return {
+        glb: compiled.glb,
+        invariants: compiled.invariants,
+        diagnostics: compiled.diagnostics,
+        durationMs: compiled.durationMs,
+        sha256: compiled.sha256,
+        cached: compiled.cached
+      }
+    }
+    const bpId: BlueprintId = input.blueprintId && isValidBlueprintId(input.blueprintId)
+      ? input.blueprintId
+      : 'gundam-command'
+    const code = renderBlueprintScript(bpId, input.colorHex)
+    const compiled = await this.sculta.compileScriptToGlb(code, { strict: true, name: bpId })
+    return {
+      glb: compiled.glb,
+      invariants: compiled.invariants,
+      diagnostics: compiled.diagnostics,
+      durationMs: compiled.durationMs,
+      sha256: compiled.sha256,
+      cached: compiled.cached
+    }
+  }
+
+  async handleRpc(method: string, payload: unknown): Promise<unknown> {
+    const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
+    switch (method) {
+      case 'hq3d.getSnapshot':
+        return this.latestSnapshot ?? (await this.refreshSnapshot())
+      case 'hq3d.refresh':
+        return await this.refreshSnapshot()
+      case 'hq3d.getModelGlb': {
+        const res = await this.getModelGlbBytes({
+          blueprintId: typeof body.blueprintId === 'string' ? body.blueprintId : undefined,
+          customModelKey: typeof body.customModelKey === 'string' ? body.customModelKey : undefined,
+          colorHex: typeof body.colorHex === 'string' ? body.colorHex : undefined
+        })
+        return {
+          ok: true,
+          glbBase64: Buffer.from(res.glb).toString('base64'),
+          invariants: res.invariants,
+          diagnostics: res.diagnostics,
+          durationMs: res.durationMs,
+          sha256: res.sha256,
+          cached: res.cached
+        }
+      }
+      case 'hq3d.compileSculta': {
+        const code = typeof body.code === 'string' ? body.code : ''
+        const strict = body.strict !== false
+        try {
+          const compiled = await this.sculta.compileScriptToGlb(code, { strict, name: 'forge-custom' })
+          let modelKey: string | undefined
+          const assignTarget = body.assignTarget as { kind?: 'bot' | 'squad'; id?: string } | undefined
+          if (assignTarget?.kind && assignTarget?.id) {
+            modelKey = `custom-${Date.now().toString(36)}`
+            this.customModels.set(modelKey, {
+              key: modelKey,
+              name: sanitizeSingleLineInput(body.modelName, 48) || modelKey,
+              code,
+              updatedAt: Date.now()
+            })
+            await this.saveCustomModels()
+            if (assignTarget.kind === 'squad') {
+              const sq = this.squads.find((s) => s.id === assignTarget.id)
+              if (sq) {
+                sq.customModelKey = modelKey
+                await this.saveSquads(this.squads)
+              }
+            } else if (assignTarget.kind === 'bot') {
+              const cur = this.botModelOverrides.get(assignTarget.id) || {}
+              this.botModelOverrides.set(assignTarget.id, { ...cur, customModelKey: modelKey })
+              await this.saveBotOverrides()
+            }
+            await this.refreshSnapshot()
+          }
+          return {
+            ok: true,
+            glbBase64: Buffer.from(compiled.glb).toString('base64'),
+            invariants: compiled.invariants,
+            diagnostics: compiled.diagnostics,
+            durationMs: compiled.durationMs,
+            sha256: compiled.sha256,
+            cached: compiled.cached,
+            modelKey
+          }
+        } catch (err: unknown) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+      case 'hq3d.exportSculta': {
+        const code = typeof body.code === 'string' ? body.code : ''
+        const format = (typeof body.format === 'string' ? body.format : 'glb') as ScultaExportFormat
+        try {
+          const out = await this.sculta.exportCustomModel(code, format, {
+            strict: body.strict !== false,
+            size: typeof body.size === 'number' ? body.size : 512,
+            view: typeof body.view === 'string' ? body.view : 'quad'
+          })
+          return {
+            ok: true,
+            format,
+            mimeType: out.mimeType,
+            filename: `cyber-hq-3d-mecha.${out.ext}`,
+            dataBase64: Buffer.from(out.bytes).toString('base64'),
+            invariants: out.invariants,
+            durationMs: out.durationMs
+          }
+        } catch (err: unknown) {
+          return { ok: false, format, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+      case 'hq3d.getBotDetail': {
+        const snap = this.latestSnapshot ?? (await this.refreshSnapshot())
+        const bot = snap.bots.find((b) => b.id === body.botId || b.name === body.botName || b.name === body.botId) || null
+        return await this.kernel.getBotDetail(bot, snap.workers)
+      }
+      case 'hq3d.updateBotSoul': {
+        return await this.kernel.updateBotSoul(String(body.botDir || ''), String(body.content || ''))
+      }
+      case 'hq3d.sendBotMessage': {
+        const snap = this.latestSnapshot ?? (await this.refreshSnapshot())
+        const targetKind = body.targetKind === 'squad' ? 'squad' : 'bot'
+        const targetId = String(body.targetId || '')
+        let botNames: string[] = []
+        if (targetKind === 'squad') {
+          const sq = snap.squads.find((s) => s.id === targetId || s.name === targetId)
+          if (sq) {
+            botNames = snap.bots.filter((b) => sq.botIds.includes(b.id)).map((b) => b.name)
+          }
+        } else if (targetId) {
+          botNames = [targetId]
+        }
+        return await this.kernel.sendBotMessage({
+          botNames,
+          type: body.type === 'question' ? 'question' : 'handoff',
+          subject: String(body.subject || ''),
+          body: String(body.body || '')
+        })
+      }
+      case 'hq3d.proposeBot': {
+        return await this.kernel.proposeNewBot({
+          name: String(body.name || ''),
+          purpose: String(body.purpose || ''),
+          agent: typeof body.agent === 'string' ? body.agent : undefined,
+          template: typeof body.template === 'string' ? body.template : undefined
+        })
+      }
+      case 'hq3d.openBotChat': {
+        return await this.kernel.openBotChat(String(body.botName || ''), typeof body.chatId === 'string' ? body.chatId : undefined)
+      }
+      case 'hq3d.openSession': {
+        const wsId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
+        const termId = typeof body.terminalId === 'string' ? body.terminalId : ''
+        if (wsId && this.orca?.host) {
+          await this.orca.host.call('workspace.open', { workspaceId: wsId }).catch(() => null)
+        }
+        if (termId && this.orca?.host) {
+          await this.orca.host.call('terminal.focus', { terminalId: termId }).catch(() => null)
+        }
+        return { opened: Boolean(wsId || termId), detail: wsId ? `Focused workspace ${wsId}` : 'No target workspace' }
+      }
+      case 'hq3d.openNeedsYou': {
+        const botName = typeof body.botName === 'string' ? body.botName : ''
+        if (botName) {
+          return await this.kernel.openBotChat(botName, typeof body.chatId === 'string' ? body.chatId : undefined)
+        }
+        return { opened: false, detail: 'No bot specified' }
+      }
+      case 'hq3d.manageItem': {
+        return await this.kernel.manageItem(body as unknown as ManageItemInput)
+      }
+      case 'hq3d.inspectWorker': {
+        return await this.kernel.inspectWorker(typeof body.dispatchId === 'string' ? body.dispatchId : undefined)
+      }
+      case 'hq3d.stopWorker': {
+        const res = await this.kernel.stopWorker(String(body.dispatchId || ''), Boolean(body.confirm))
+        if (res.ok) await this.refreshSnapshot()
+        return res
+      }
+      case 'hq3d.manageSquad': {
+        const res = this.kernel.applySquadMutation(this.squads, body as unknown as ManageSquadInput, this.themeMode)
+        if (res.ok) {
+          await this.saveSquads(res.squads)
+          await this.refreshSnapshot()
+        }
+        return res
+      }
+      case 'hq3d.setThemeMode': {
+        const nextMode: ThemeDoctrine =
+          body.themeMode === 'gundam' || body.themeMode === 'eva' ? body.themeMode : 'hybrid'
+        this.themeMode = nextMode
+        await this.orca?.storage?.set(STORAGE_THEME_KEY, nextMode).catch(() => undefined)
+        await this.refreshSnapshot()
+        return { ok: true, themeMode: nextMode }
+      }
+      case 'hq3d.rexAction': {
+        const cfg = await this.readSettings()
+        return await this.kernel.handleRexAction(body as unknown as RexActionInput, cfg.sshTargets)
+      }
+      case 'hq3d.wikiQuery': {
+        const cfg = await this.readSettings()
+        return await this.kernel.queryWiki(body as unknown as WikiQueryInput, cfg.llmWikiHubId)
+      }
+      case 'hq3d.wikiAction': {
+        return await this.kernel.actWiki(body as unknown as WikiActionInput)
+      }
+      case 'hq3d.memoryQuery': {
+        return await this.kernel.queryMemory(body as unknown as MemoryQueryInput)
+      }
+      case 'hq3d.memoryAction': {
+        const res = await this.kernel.actMemory(body as unknown as MemoryActionInput)
+        if (res.ok) await this.refreshSnapshot()
+        return res
+      }
+      case 'hq3d.skillsQuery': {
+        const q = body as unknown as SkillsQueryInput
+        if (q.action === 'read') return await this.kernel.readSkillFile(String(q.filePath || ''))
+        return { skills: await this.kernel.listSkills(q.botDir) }
+      }
+      case 'hq3d.skillsAction': {
+        const res = await this.kernel.actSkill(body as unknown as SkillsActionInput)
+        if (res.ok) await this.refreshSnapshot()
+        return res
+      }
+      case 'hq3d.mcpQuery': {
+        const q = body as unknown as McpQueryInput
+        return { servers: await this.kernel.listMcpServers(q.botName) }
+      }
+      case 'hq3d.mcpAction': {
+        const res = await this.kernel.actMcp(body as unknown as McpActionInput)
+        if (res.ok) await this.refreshSnapshot()
+        return res
+      }
+      case 'hq3d.saveVideo': {
+        const b64 = typeof body.base64 === 'string' ? body.base64 : ''
+        if (!b64) return { saved: false, path: null, bytes: 0, error: 'Empty video payload' }
+        const buf = Buffer.from(b64, 'base64')
+        const outDir = path.join(os.homedir(), 'Downloads')
+        await fs.mkdir(outDir, { recursive: true })
+        const safeName = sanitizeSingleLineInput(body.filename, 80).replace(/[^A-Za-z0-9._-]/g, '_') || `cyber-hq-3d-${Date.now()}.webm`
+        const outPath = path.join(outDir, safeName)
+        await fs.writeFile(outPath, buf)
+        return { saved: true, path: outPath, bytes: buf.byteLength }
+      }
+      case 'hq3d.openFullscreenWall': {
+        if (!this.wallUrl) {
+          return { opened: false, url: null, error: 'Wall server not running' }
+        }
+        if (os.platform() === 'darwin') {
+          await execFileAsync('open', [this.wallUrl], { timeout: 2500 }).catch(() => null)
+        } else if (os.platform() === 'linux') {
+          await execFileAsync('xdg-open', [this.wallUrl], { timeout: 2500 }).catch(() => null)
+        }
+        return { opened: true, url: this.wallUrl }
+      }
+      default:
+        throw new Error(`Unknown RPC method: ${method}`)
+    }
+  }
+
+  async startWallServer(preferredPort?: number): Promise<string> {
+    if (this.wallUrl && this.wallServer) return this.wallUrl
+    if (!this.wallToken) {
+      this.wallToken = crypto.randomBytes(24).toString('hex')
+    }
+    const targetPort = preferredPort ?? this.wallPort
+    const assetsRoot = path.join(this.pluginRoot, 'assets')
+    const panelPath = path.join(this.pluginRoot, 'src', 'panel.html')
+
+    const srv = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res, srv, assetsRoot, panelPath).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Internal error' }))
+        }
+      })
+    })
+
+    const bindPort = (p: number) =>
+      new Promise<void>((resolve, reject) => {
+        const onErr = (err?: Error & { code?: string }) => {
+          srv.removeAllListeners('listening')
+          reject(err || new Error('listen failed'))
+        }
+        srv.once('error', onErr)
+        srv.listen(p, '127.0.0.1', () => {
+          srv.removeListener('error', onErr)
+          resolve()
+        })
+      })
+
+    try {
+      await bindPort(targetPort)
+    } catch {
+      await bindPort(0)
+    }
+    const addr = srv.address()
+    const boundPort = typeof addr === 'object' && addr ? addr.port : targetPort
+    this.wallServer = srv
+    this.wallPort = boundPort
+    this.wallUrl = `http://127.0.0.1:${boundPort}/?wall=1&token=${encodeURIComponent(this.wallToken)}`
+    return this.wallUrl
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    srv: http.Server,
+    assetsRoot: string,
+    panelPath: string
+  ): Promise<void> {
+    const reqUrl = req.url || '/'
+    const qIdx = reqUrl.indexOf('?')
+    const pathname = qIdx >= 0 ? reqUrl.slice(0, qIdx) : reqUrl
+    const queryStr = qIdx >= 0 ? reqUrl.slice(qIdx + 1) : ''
+    const params = new URLSearchParams(queryStr)
+
+    if (pathname === '/favicon.ico' && req.method === 'GET') {
+      res.writeHead(204)
+      res.end()
+      return
+    }
+
+    // Public offline plugin assets (path-jailed inside assets/)
+    if (pathname.startsWith('/assets/') && req.method === 'GET') {
+      if (pathname === '/assets/vendor/sculta/sculta.wasm') {
+        const wasmBytes = await this.sculta.getWasmBytes()
+        res.writeHead(200, { 'Content-Type': 'application/wasm', 'Cache-Control': 'public, max-age=3600' })
+        res.end(wasmBytes)
+        return
+      }
+      const rel = pathname.slice('/assets/'.length).split('/').filter(Boolean)
+      try {
+        const target = await resolvePathInJail(assetsRoot, ...rel)
+        const ext = path.extname(target).toLowerCase()
+        const mime = MIME_MAP[ext]
+        if (!mime) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' })
+          res.end('Forbidden asset type')
+          return
+        }
+        const bytes = await fs.readFile(target)
+        res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache' })
+        res.end(bytes)
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'text/plain' })
+        res.end('Asset not found')
+      }
+      return
+    }
+
+    // Token check for HTML & all /api/* routes
+    const rawHdrTok = req.headers['x-hq-token']
+    const hdrTok = Array.isArray(rawHdrTok) ? rawHdrTok[0] : rawHdrTok
+    const suppliedTok = params.get('token') || hdrTok || ''
+    if (!constantTimeTokenEqual(suppliedTok, this.wallToken)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' })
+      res.end('Forbidden')
+      return
+    }
+
+    if (pathname === '/' && req.method === 'GET') {
+      let html = await fs.readFile(panelPath, 'utf8')
+      html = html.replace(/\.\.\/assets\//g, '/assets/')
+      const inject = `<script>window.__HQ3D_TOKEN__ = ${JSON.stringify(this.wallToken)};</script>`
+      html = html.replace('</head>', `${inject}\n</head>`)
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(html)
+      return
+    }
+
+    if (pathname === '/api/snapshot' && req.method === 'GET') {
+      const snap = await this.handleRpc('hq3d.getSnapshot', {})
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(snap))
+      return
+    }
+
+    if (pathname === '/api/stream' && req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      })
+      this.sseClients.add(res)
+      if (this.latestSnapshot) {
+        res.write(`event: snapshot\ndata: ${JSON.stringify(this.latestSnapshot)}\n\n`)
+      }
+      const hb = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n')
+      }, 15000)
+      req.on('close', () => {
+        clearInterval(hb)
+        this.sseClients.delete(res)
+      })
+      return
+    }
+
+    const modelMatch = pathname.match(/^\/api\/models\/([A-Za-z0-9._-]+)\.glb$/)
+    if (modelMatch && req.method === 'GET') {
+      const modelId = modelMatch[1]
+      const colorHex = params.get('color') || undefined
+      const out = await this.getModelGlbBytes(
+        modelId.startsWith('custom-')
+          ? { customModelKey: modelId, colorHex }
+          : { blueprintId: modelId, colorHex }
+      )
+      res.writeHead(200, {
+        'Content-Type': 'model/gltf-binary',
+        'Cache-Control': 'no-store',
+        'X-Sculta-SHA256': out.sha256
+      })
+      res.end(out.glb)
+      return
+    }
+
+    // All POST /api/* mutations require strict loopback + CSRF + constant-time X-HQ-Token
+    if (req.method === 'POST' && pathname.startsWith('/api/')) {
+      const addr = srv.address()
+      const boundPort = (typeof addr === 'object' && addr ? addr.port : 0) || this.wallPort
+      if (!isTrustedLoopbackMutation(req, this.wallToken, boundPort)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' })
+        res.end('Forbidden')
+        return
+      }
+      const body = await readJsonBody(req)
+      const postRouteToRpc: Record<string, string> = {
+        '/api/refresh': 'hq3d.refresh',
+        '/api/sculta/compile': 'hq3d.compileSculta',
+        '/api/sculta/export': 'hq3d.exportSculta',
+        '/api/bot-detail': 'hq3d.getBotDetail',
+        '/api/bot/soul': 'hq3d.updateBotSoul',
+        '/api/bot/send': 'hq3d.sendBotMessage',
+        '/api/bot/propose': 'hq3d.proposeBot',
+        '/api/open-bot-chat': 'hq3d.openBotChat',
+        '/api/open-session': 'hq3d.openSession',
+        '/api/open-needs-you': 'hq3d.openNeedsYou',
+        '/api/item': 'hq3d.manageItem',
+        '/api/worker/inspect': 'hq3d.inspectWorker',
+        '/api/worker/stop': 'hq3d.stopWorker',
+        '/api/squad': 'hq3d.manageSquad',
+        '/api/theme': 'hq3d.setThemeMode',
+        '/api/rex': 'hq3d.rexAction',
+        '/api/wiki/query': 'hq3d.wikiQuery',
+        '/api/wiki/action': 'hq3d.wikiAction',
+        '/api/memory/query': 'hq3d.memoryQuery',
+        '/api/memory/action': 'hq3d.memoryAction',
+        '/api/skills/query': 'hq3d.skillsQuery',
+        '/api/skills/action': 'hq3d.skillsAction',
+        '/api/mcp/query': 'hq3d.mcpQuery',
+        '/api/mcp/action': 'hq3d.mcpAction',
+        '/api/save-video': 'hq3d.saveVideo',
+        '/api/open-wall': 'hq3d.openFullscreenWall'
+      }
+      const rpcMethod = postRouteToRpc[pathname]
+      if (!rpcMethod) {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end('{"error":"not_found"}')
+        return
+      }
+      const result = await this.handleRpc(rpcMethod, body)
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(result))
+      return
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain' })
+    res.end('Not found')
+  }
+
+  async start(): Promise<void> {
+    await this.loadPersistedState()
+    const cfg = await this.readSettings()
+    await this.startWallServer(cfg.wallPort)
+    await this.refreshSnapshot()
+    this.pollTimer = setInterval(() => {
+      if (!this.disposed) void this.refreshSnapshot().catch(() => undefined)
+    }, cfg.pollIntervalSec * 1000)
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+    for (const res of this.sseClients) {
+      try {
+        res.end()
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear()
+    if (this.wallServer) {
+      await new Promise<void>((resolve) => this.wallServer!.close(() => resolve()))
+      this.wallServer = null
+    }
+  }
+}
+
+let activeRuntime: CyberHq3dRuntime | null = null
+
+const RPC_METHODS = [
+  'hq3d.getSnapshot',
+  'hq3d.refresh',
+  'hq3d.getModelGlb',
+  'hq3d.compileSculta',
+  'hq3d.exportSculta',
+  'hq3d.getBotDetail',
+  'hq3d.updateBotSoul',
+  'hq3d.sendBotMessage',
+  'hq3d.proposeBot',
+  'hq3d.openBotChat',
+  'hq3d.openSession',
+  'hq3d.openNeedsYou',
+  'hq3d.manageItem',
+  'hq3d.inspectWorker',
+  'hq3d.stopWorker',
+  'hq3d.manageSquad',
+  'hq3d.setThemeMode',
+  'hq3d.rexAction',
+  'hq3d.wikiQuery',
+  'hq3d.wikiAction',
+  'hq3d.memoryQuery',
+  'hq3d.memoryAction',
+  'hq3d.skillsQuery',
+  'hq3d.skillsAction',
+  'hq3d.mcpQuery',
+  'hq3d.mcpAction',
+  'hq3d.saveVideo',
+  'hq3d.openFullscreenWall'
+] as const
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const runtime = new CyberHq3dRuntime(orca)
+  activeRuntime = runtime
+
+  for (const m of RPC_METHODS) {
+    orca.panels.handle(m, (payload) => runtime.handleRpc(m, payload) as never)
+  }
+
+  orca.commands.register('cyber-hq-3d.refresh', async () => {
+    await runtime.refreshSnapshot()
+  })
+  orca.commands.register('cyber-hq-3d.openWall', async () => {
+    await runtime.handleRpc('hq3d.openFullscreenWall', {})
+  })
+
+  orca.events.on('agent.status.changed', () => {
+    void runtime.refreshSnapshot().catch(() => undefined)
+  })
+  orca.events.on('workspace.created', () => {
+    void runtime.refreshSnapshot().catch(() => undefined)
+  })
+  orca.events.on('workspace.removed', () => {
+    void runtime.refreshSnapshot().catch(() => undefined)
+  })
+
+  void runtime.start().catch((err) => {
+    orca.log?.error?.('Cyber HQ 3D failed to start:', err)
+  })
+}
+
+export function deactivate(): void {
+  if (activeRuntime) {
+    void activeRuntime.dispose()
+    activeRuntime = null
+  }
+}

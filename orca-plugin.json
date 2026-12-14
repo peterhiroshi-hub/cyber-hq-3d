@@ -1,0 +1,173 @@
+{
+  "manifestVersion": 2,
+  "id": "cyber-hq-3d",
+  "name": "Cyber HQ 3D · Mecha Command OS",
+  "version": "0.1.0",
+  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js PBR: Gundam x EVA Mecha Command visualization, full multi-host & Rex 1.0.1 fleet telemetry, Knowledge & Capability Orbital Stations (LLM Wiki, Memory, Skills, MCP), and full Orca-kernel Bot & Team control + interactive Sculta-Pipe 3D Mecha Forge.",
+  "author": {
+    "name": "peterhiroshi-hub",
+    "url": "https://github.com/peterhiroshi-hub"
+  },
+  "repository": "https://github.com/peterhiroshi-hub/cyber-hq-3d",
+  "homepage": "https://github.com/peterhiroshi-hub/cyber-hq-3d",
+  "license": "GPL-3.0-or-later",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.webp",
+    "alt": "Cyber HQ 3D GeoFront command theater showing MAGI Triad, Gundam & EVA Bot Mechas, Compute Host Carriers, Plasma Conduits, and Knowledge Orbital Stations"
+  },
+  "screenshots": [
+    {
+      "path": "assets/cover.webp",
+      "alt": "Cyber HQ 3D command overview with MAGI Core, inner Bot Mecha hangar ring, outer Compute Host Carriers, and high-orbit Knowledge Stations",
+      "caption": "Cyber HQ 3D · Mecha Command OS — Hybrid Gundam x EVA 3D Command Theater",
+      "theme": "dark"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "cyber-hq-3d",
+        "title": "Cyber HQ 3D",
+        "icon": {
+          "path": "M12 2L4 7v10l8 5 8-5V7l-8-5zm0 0v20M4 7l8 5 8-5",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "cyber-hq-3d.refresh",
+        "title": "Cyber HQ 3D: Refresh Fleet & Models"
+      },
+      {
+        "id": "cyber-hq-3d.openWall",
+        "title": "Cyber HQ 3D: Open Fullscreen 3D Command Wall"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "hq3d-status",
+        "text": "HQ3D · Booting",
+        "icon": "activity",
+        "tone": "accent",
+        "tooltip": "Cyber HQ 3D — Mecha Command OS",
+        "command": "cyber-hq-3d.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "controlEnvironment",
+        "title": "Bot Control Environment",
+        "description": "Paired Orca environment hosting the Bot control plane (leave blank for automatic discovery).",
+        "type": "string",
+        "default": "",
+        "placeholder": "auto"
+      },
+      {
+        "key": "sshTargets",
+        "title": "Remote SSH Targets",
+        "description": "Optional comma-separated envName=user@host map for remote CPU/RAM/Disk/GPU telemetry.",
+        "type": "string",
+        "default": "",
+        "placeholder": "envA=user@host,envB=user@host"
+      },
+      {
+        "key": "hubRelays",
+        "title": "Hub Relay URLs (Optional Override)",
+        "description": "Optional comma-separated envName=http://host:port#token overrides for Hub Relays.",
+        "type": "string",
+        "default": "",
+        "placeholder": "auto"
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Refresh Interval (Seconds)",
+        "description": "How often Cyber HQ 3D sweeps fleet telemetry and hardware status.",
+        "type": "integer",
+        "default": 5,
+        "minimum": 3,
+        "maximum": 120
+      },
+      {
+        "key": "rexIntegration",
+        "title": "Rex Terminal Telemetry",
+        "description": "Integrate local and paired Rex multiplexer telemetry, OSC 7501 status, and War Room actions.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "on", "off"],
+        "enumLabels": [
+          "Auto (enable silently when Rex is running)",
+          "On (probe Rex across hosts)",
+          "Off (disable Rex telemetry)"
+        ]
+      },
+      {
+        "key": "llmWikiHubId",
+        "title": "LLM Wiki Hub ID",
+        "description": "Notion LLM Wiki Hub or Space UUID queried by the 3D Knowledge Orbit and Wiki drawer.",
+        "type": "string",
+        "default": "42f84fec-0de0-8181-a385-f5016ffc4af3"
+      },
+      {
+        "key": "defaultThemeMode",
+        "title": "Default 3D Doctrine",
+        "description": "Default Gundam x EVA visual doctrine for the 3D Command Stage.",
+        "type": "string",
+        "default": "hybrid",
+        "enum": ["hybrid", "gundam", "eva"],
+        "enumLabels": [
+          "Hybrid NERV x UC",
+          "Gundam UC",
+          "EVA NERV"
+        ]
+      },
+      {
+        "key": "wallPort",
+        "title": "Command Wall HTTP Port",
+        "description": "Loopback HTTP port for the Fullscreen 3D Command Wall server (falls back to an ephemeral port if busy).",
+        "type": "integer",
+        "default": 19779,
+        "minimum": 1024,
+        "maximum": 65535
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
