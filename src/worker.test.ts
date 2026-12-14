@@ -35,7 +35,7 @@ import {
   sanitizeActiveTitle,
   unwrapOrcaCliEnvelope
 } from './telemetry.ts'
-import { CyberHq3dRuntime, buildPanelPushSnapshot, fitsPanelBudget } from './worker.ts'
+import { CyberHq3dRuntime, buildPanelPushSnapshot, fitsPanelBudget, matchesNeedsYouForBot } from './worker.ts'
 
 describe('1. Sculta-3D WASM CAD Engine & All 14 Parametric Blueprints', () => {
   const kernel = new ScultaKernel()
@@ -1777,6 +1777,28 @@ describe('8. v0.3.0 GeoFront Ascension: Semantic Clustering, Migration, Leadersh
     assert.equal(pushed.refreshRequired, true)
     assert.equal(fitsPanelBudget(pushed), true)
 
+    // Exact 204799 vs 204800 UTF-8 byte boundary
+    const probeSnap: Hq3dSnapshot = {
+      ...baseSnap,
+      needsYou: [{ id: 'ny-exact', kind: 'item', number: 1, bot: 'b1', host: 'local', title: '', question: null, replyCount: 0, chatId: null, chatTitle: null, workspaceId: null, workspacePath: null, terminalId: null, updatedAt: null }]
+    }
+    const baseBytes = Buffer.byteLength(JSON.stringify(buildPanelPushSnapshot(probeSnap)), 'utf8')
+    const neededUnder = 204799 - baseBytes
+    const underSnap: Hq3dSnapshot = {
+      ...probeSnap,
+      needsYou: [{ ...probeSnap.needsYou[0], title: 'x'.repeat(neededUnder) }]
+    }
+    const pushedUnder = buildPanelPushSnapshot(underSnap)
+    assert.equal(Buffer.byteLength(JSON.stringify(pushedUnder), 'utf8'), 204799)
+    assert.equal(pushedUnder.refreshRequired, undefined, '204799 bytes must fit slim panel push budget (< 204800)')
+
+    const atLimitSnap: Hq3dSnapshot = {
+      ...probeSnap,
+      needsYou: [{ ...probeSnap.needsYou[0], title: 'x'.repeat(neededUnder + 1) }]
+    }
+    const pushedAtLimit = buildPanelPushSnapshot(atLimitSnap)
+    assert.equal(pushedAtLimit.refreshRequired, true, '204800 bytes must trigger refreshRequired notice')
+
     // Verify 128 KiB chunked model delivery RPC
     const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-chunk-'))
     const runtime = new CyberHq3dRuntime(null, {
@@ -1797,6 +1819,119 @@ describe('8. v0.3.0 GeoFront Ascension: Semantic Clustering, Migration, Leadersh
       assert.equal(reassembled.toString('base64'), glbRes.glbBase64)
     } finally {
       await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('persists ejectBot exclusions across Creative, prefix, and 1-member groups, fails closed on unknown assignBot, persists disband, and avoids ambiguous NeedsYou double-count', async () => {
+    const svc = new OrcaKernelService({ orcaBin: null, rexBin: null, wikiBin: null })
+    const bots: BotNodeInfo[] = [
+      makeTestBot('b-cr', 'AE Motion Lead'),
+      makeTestBot('b-ep1', 'Epsilon Alpha', { role: 'delivery' }),
+      makeTestBot('b-ep2', 'Epsilon Beta', { role: 'delivery' }),
+      makeTestBot('b-solo', 'Solo Member', { role: 'delivery' })
+    ]
+    const groups = [
+      { dirName: 'group-solo-team', botId: 'g-solo', name: 'Solo Team', agent: 'codex', purpose: '', isGroup: true, members: ['b-solo'], memoryLines: 0, hasSoul: false, skillCount: 0 }
+    ]
+    const initial = svc.deriveInitialSquads(bots, groups, [], 'hybrid')
+    assert.ok(initial.find((s) => s.id === 'squad-creative')?.botIds.includes('b-cr'))
+    assert.ok(initial.find((s) => s.id === 'sq-epsilon')?.botIds.includes('b-ep1'))
+    assert.ok(initial.find((s) => s.id === 'sq-group-solo-team')?.botIds.includes('b-solo'))
+
+    // Fail-closed assignBot when context.bots rejects unknown botIds
+    const badUnknown = svc.applySquadMutation(initial, { action: 'assignBot', squadId: 'squad-command', botId: 'b-missing' }, 'hybrid', { bots })
+    assert.equal(badUnknown.ok, false)
+
+    // Eject from squad-creative -> stays in squad-operations after deriveInitialSquads
+    const ejCr = svc.applySquadMutation(initial, { action: 'ejectBot', squadId: 'squad-creative', botId: 'b-cr' }, 'hybrid', { bots })
+    assert.equal(ejCr.ok, true)
+    const afterCr = svc.deriveInitialSquads(bots, groups, ejCr.squads, 'hybrid')
+    assert.equal(afterCr.find((s) => s.id === 'squad-creative')?.botIds.includes('b-cr') ?? false, false)
+    assert.ok(afterCr.find((s) => s.id === 'squad-operations')?.botIds.includes('b-cr'))
+
+    // Eject from prefix squad sq-epsilon -> stays in squad-operations after deriveInitialSquads
+    const ejPrefix = svc.applySquadMutation(afterCr, { action: 'ejectBot', squadId: 'sq-epsilon', botId: 'b-ep1' }, 'hybrid', { bots })
+    assert.equal(ejPrefix.ok, true)
+    const afterPrefix = svc.deriveInitialSquads(bots, groups, ejPrefix.squads, 'hybrid')
+    assert.equal(afterPrefix.find((s) => s.id === 'sq-epsilon')?.botIds.includes('b-ep1') ?? false, false)
+    assert.ok(afterPrefix.find((s) => s.id === 'squad-operations')?.botIds.includes('b-ep1'))
+
+    // Eject sole member from 1-member non-custom group -> group hits 0 members and bot remains in squad-operations
+    const ejSolo = svc.applySquadMutation(afterPrefix, { action: 'ejectBot', squadId: 'sq-group-solo-team', botId: 'b-solo' }, 'hybrid', { bots })
+    assert.equal(ejSolo.ok, true)
+    const afterSolo = svc.deriveInitialSquads(bots, groups, ejSolo.squads, 'hybrid')
+    assert.equal(afterSolo.find((s) => s.id === 'sq-group-solo-team')?.botIds.includes('b-solo') ?? false, false)
+    assert.ok(afterSolo.find((s) => s.id === 'squad-operations')?.botIds.includes('b-solo'))
+
+    // Direct unit check for P2-1: duplicate bot names without valid botId never match ambiguously
+    const validIds = new Set(['b-dup-1', 'b-dup-2', 'b-uniq'])
+    const dupCounts = new Map([['DupBot', 2], ['UniqBot', 1]])
+    assert.equal(matchesNeedsYouForBot({ botId: null, bot: 'DupBot' }, { id: 'b-dup-1', name: 'DupBot' }, validIds, dupCounts), false)
+    assert.equal(matchesNeedsYouForBot({ botId: 'b-dup-2', bot: 'DupBot' }, { id: 'b-dup-1', name: 'DupBot' }, validIds, dupCounts), false)
+    assert.equal(matchesNeedsYouForBot({ botId: 'b-dup-2', bot: 'DupBot' }, { id: 'b-dup-2', name: 'DupBot' }, validIds, dupCounts), true)
+    assert.equal(matchesNeedsYouForBot({ botId: null, bot: 'UniqBot' }, { id: 'b-uniq', name: 'UniqBot' }, validIds, dupCounts), true)
+
+    // Full runtime persistence check: disband persists across restart, persisted squads strip derived fields
+    const store = new Map<string, unknown>()
+    const mockStorage = {
+      get: async <T>(key: string): Promise<T | undefined> => store.get(key) as T | undefined,
+      set: async (key: string, val: unknown): Promise<void> => {
+        store.set(key, JSON.parse(JSON.stringify(val)))
+      }
+    }
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-persist-'))
+    try {
+      for (const [dir, id, name] of [
+        ['ops-alpha', 'b-ops-1', 'Ops Delivery'],
+        ['zeta-alpha', 'b-zeta-1', 'Zeta Alpha'],
+        ['zeta-beta', 'b-zeta-2', 'Zeta Beta']
+      ]) {
+        await fs.mkdir(path.join(tmpBots, dir), { recursive: true })
+        await fs.writeFile(path.join(tmpBots, dir, 'bot.json'), JSON.stringify({ id, name, agent: 'codex' }))
+      }
+
+      const cliMock = async () => ({})
+
+      const runtime1 = new CyberHq3dRuntime(
+        { storage: mockStorage } as never,
+        {
+          kernel: new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null }),
+          rexBin: null,
+          cli: cliMock
+        }
+      )
+      await runtime1.loadPersistedState()
+      const snap1 = (await runtime1.handleRpc('hq3d.refresh', {})) as Hq3dSnapshot
+      assert.ok(snap1.squads.some((s) => s.id === 'sq-zeta'), 'Zeta prefix squad initially created')
+
+      const disbandRes = (await runtime1.handleRpc('hq3d.manageSquad', { action: 'disband', squadId: 'sq-zeta' })) as { ok: boolean }
+      assert.equal(disbandRes.ok, true)
+      await runtime1.dispose()
+
+      const savedSquads = store.get('hq3d.squads.v1') as Array<Record<string, unknown>>
+      assert.ok(Array.isArray(savedSquads) && savedSquads.length > 0)
+      for (const s of savedSquads) {
+        assert.equal('workingCount' in s, false, 'persisted squads must omit transient workingCount')
+        assert.equal('needsYouCount' in s, false, 'persisted squads must omit transient needsYouCount')
+        assert.equal('leaderBotId' in s, false, 'persisted squads must omit transient leaderBotId')
+        assert.equal('memberCount' in s, false, 'persisted squads must omit transient memberCount')
+      }
+
+      // Second runtime instance loads persisted state -> sq-zeta stays disbanded
+      const runtime2 = new CyberHq3dRuntime(
+        { storage: mockStorage } as never,
+        {
+          kernel: new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null }),
+          rexBin: null,
+          cli: cliMock
+        }
+      )
+      await runtime2.loadPersistedState()
+      const snap2 = (await runtime2.handleRpc('hq3d.refresh', {})) as Hq3dSnapshot
+      assert.equal(snap2.squads.some((s) => s.id === 'sq-zeta'), false, 'disbanded prefix squad must stay disbanded after restart')
+      await runtime2.dispose()
+    } finally {
       await fs.rm(tmpBots, { recursive: true, force: true })
     }
   })

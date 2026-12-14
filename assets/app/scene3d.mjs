@@ -718,6 +718,10 @@ export class Scene3D {
     this.islandLayout = null
     this.hostAnchorMap = new Map()
     this.islandPools = null
+    this.inlaysMesh = null
+    this.conduitResources = new Set()
+    this._scratchDummy = new THREE.Object3D()
+    this._scratchVec = new THREE.Vector3()
     this.layoutDirty = true
 
     this.pickables = []
@@ -785,6 +789,7 @@ export class Scene3D {
     this.controls.minDistance = 5
     this.controls.maxPolarAngle = Math.PI * 0.48
     this.controls.target.set(...initOv.target)
+    this.ensureCameraBounds(initOv.dist)
     this._onControlsStart = () => {
       this.flyTarget = null
       this.tourActive = false
@@ -826,6 +831,8 @@ export class Scene3D {
     }
     this._onContextRestored = () => {
       this.contextLost = false
+      this.createEnvironmentIbl()
+      this.applyDoctrine(this.themeMode)
       this.onWebGlRestored()
       this.lastStructureSig = ''
       this.handleResize()
@@ -924,18 +931,24 @@ export class Scene3D {
     return set
   }
 
-  setupEnvironment() {
+  createEnvironmentIbl() {
     try {
+      this.envTarget?.dispose?.()
+      this.pmremGenerator?.dispose?.()
       this.pmremGenerator = new THREE.PMREMGenerator(this.renderer)
       this.pmremGenerator.compileEquirectangularShader()
       const roomEnv = new RoomEnvironment()
       this.envTarget = this.pmremGenerator.fromScene(roomEnv, 0.04)
       roomEnv.dispose()
       this.scene.environment = this.envTarget.texture
-      this.scene.environmentIntensity = 1.12
+      this.scene.environmentIntensity = DOCTRINES[this.themeMode]?.envIntensity ?? 1.12
     } catch {
       // Fall back gracefully if PMREM fails
     }
+  }
+
+  setupEnvironment() {
+    this.createEnvironmentIbl()
 
     this.hemiLight = new THREE.HemisphereLight(0xa5d8ff, 0x0b1220, 0.62)
     this.scene.add(this.hemiLight)
@@ -1147,6 +1160,25 @@ export class Scene3D {
     this.camera.clearViewOffset()
   }
 
+  ensureCameraBounds(dist = 0) {
+    const r = this.currentHostRadius || 26
+    if (this.controls) {
+      this.controls.maxDistance = Math.max(
+        this.controls.maxDistance || 150,
+        150,
+        Math.round(r * 3.5),
+        Math.ceil(dist * 1.25)
+      )
+    }
+    if (this.camera) {
+      const neededFar = Math.max(320, Math.round(r * 6), Math.ceil(dist * 2.5))
+      if (neededFar > this.camera.far) {
+        this.camera.far = neededFar
+        this.camera.updateProjectionMatrix()
+      }
+    }
+  }
+
   getOverviewPreset() {
     const r = this.currentHostRadius || 26
     const { w, h, compact, usableW, usableH } = this.getViewportMetrics()
@@ -1160,7 +1192,8 @@ export class Scene3D {
     const z = Math.round(Math.cos(elevRad) * dist * 10) / 10
     return {
       pos: [0, y, z],
-      target: [0, compact ? 2.8 : 2.2, 0]
+      target: [0, compact ? 2.8 : 2.2, 0],
+      dist
     }
   }
 
@@ -1176,6 +1209,7 @@ export class Scene3D {
     }
     const p = preset === 'overview' || preset === 'fit' ? this.getOverviewPreset() : CAMERA_PRESETS[preset]
     if (!p) return false
+    if (typeof p.dist === 'number') this.ensureCameraBounds(p.dist)
     this.flyTarget = {
       pos: new THREE.Vector3(...p.pos),
       target: new THREE.Vector3(...p.target)
@@ -1364,7 +1398,14 @@ export class Scene3D {
 
   evictUnusedModelCache() {
     if (this.modelCache.size <= MAX_MODEL_CACHE) return
-    const activeKeys = new Set()
+    const activeKeys = new Set([
+      makeModelCacheKey({ blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' }),
+      makeModelCacheKey({ blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' }),
+      makeModelCacheKey({ blueprintId: 'wiki-spire', colorHex: '#38bdf8' }),
+      makeModelCacheKey({ blueprintId: 'memory-cube', colorHex: '#a77bff' }),
+      makeModelCacheKey({ blueprintId: 'skill-cartridge', colorHex: '#10b981' }),
+      makeModelCacheKey({ blueprintId: 'mcp-pylon', colorHex: '#f59e0b' })
+    ])
     if (this.latestSnap) {
       const sqMap = new Map((this.latestSnap.squads || []).map((s) => [s.id, s]))
       for (const b of this.latestSnap.bots || []) {
@@ -1374,13 +1415,30 @@ export class Scene3D {
       for (const s of this.latestSnap.squads || []) {
         activeKeys.add(makeModelCacheKey({ blueprintId: 'squad-beacon', colorHex: s.colorHex || '#00f0ff' }))
       }
+      for (const h of this.latestSnap.hosts || []) {
+        activeKeys.add(makeModelCacheKey({ blueprintId: 'host-carrier', colorHex: h.online ? '#22d3ee' : '#ef4444' }))
+      }
+      for (const w of this.latestSnap.workers || []) {
+        activeKeys.add(makeModelCacheKey({ blueprintId: 'worker-pod', colorHex: stateColorHex(w.state) }))
+      }
     }
+    const protectedAssets = new Set()
+    this.scene?.traverse((obj) => {
+      if (obj.geometry) protectedAssets.add(obj.geometry)
+      if (obj.material) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+        for (const m of mats) {
+          protectedAssets.add(m)
+          for (const tk of TEX_KEYS) if (m[tk]) protectedAssets.add(m[tk])
+        }
+      }
+    })
     for (const key of this.modelCache.keys()) {
       if (this.modelCache.size <= MAX_MODEL_CACHE) break
       if (activeKeys.has(key)) continue
       const tpl = this.modelCache.get(key)
       this.modelCache.delete(key)
-      disposeObject3D(tpl)
+      disposeObject3D(tpl, protectedAssets)
     }
   }
 
@@ -1677,12 +1735,17 @@ export class Scene3D {
       }
 
       if (island.headerEntry) {
+        island.headerEntry.squadName = sq.name
+        island.headerEntry.colorHex = sq.colorHex || island.colorHex
         island.headerEntry.text = `${sq.name.toUpperCase()} \u00B7 ${working}/${members.length}${need > 0 ? ` !${need}` : ''}`
         island.headerEntry.cls = island.urgency === 2 ? 'alert squad-tag' : need > 0 ? 'alert squad-tag' : working > 0 ? 'working squad-tag' : 'squad-tag'
         island.headerEntry.workingCount = working
         island.headerEntry.totalCount = members.length
         island.headerEntry.needsYouCount = need
         island.headerEntry.urgency = island.urgency
+      }
+      if (island.pick) {
+        island.pick.label = sq.name
       }
 
       for (const rec of island.memberEntries || []) {
@@ -1732,12 +1795,8 @@ export class Scene3D {
     }
 
     // Reconcile worker pods and aggregated conduits if worker/host link endpoints changed
-    const workersSig = JSON.stringify((snap.workers || []).map((w) => [w.id, w.host, w.bot, w.state, w.stalled]))
-    const conduitsSig = JSON.stringify([
-      workersSig,
-      (snap.bots || []).map((b) => [b.id, b.state, b.primaryHost, b.squadId]),
-      (snap.hosts || []).map((h) => (h.rex?.blocks || []).filter((blk) => blk.oscState === 'blocked').map((blk) => [blk.blockId, blk.matchedBotName, blk.matchedWorkerId]))
-    ])
+    const workersSig = this.computeWorkersSig(snap)
+    const conduitsSig = this.computeConduitsSig(snap, workersSig)
     if (workersSig !== this.lastWorkersSig) {
       this.lastWorkersSig = workersSig
       this.rebuildWorkerPods(snap)
@@ -1748,6 +1807,18 @@ export class Scene3D {
     }
 
     this.refreshSquadFxTargets()
+  }
+
+  computeWorkersSig(snap) {
+    return JSON.stringify((snap.workers || []).map((w) => [w.id, w.host, w.bot, w.state, w.stalled]))
+  }
+
+  computeConduitsSig(snap, workersSig = this.computeWorkersSig(snap)) {
+    return JSON.stringify([
+      workersSig,
+      (snap.bots || []).map((b) => [b.id, b.state, b.primaryHost, b.squadId]),
+      (snap.hosts || []).map((h) => (h.rex?.blocks || []).filter((blk) => blk.oscState === 'blocked').map((blk) => [blk.blockId, blk.matchedBotName, blk.matchedWorkerId]))
+    ])
   }
 
   updateMetricsInPlace(snap) {
@@ -1783,11 +1854,33 @@ export class Scene3D {
     }
     this.dynamicScope.dispose(disposedSet)
     this.islandPools = null
+    this.inlaysMesh = null
+    this.conduitResources.clear()
     this.hostAnchorMap.clear()
     this.squadIslands.clear()
     this.squadFx.clear()
     this.workerPodsGroup = null
     this.workerPodPickables = []
+  }
+
+  updateIslandInlayMatrices(island, deckScale) {
+    if (!this.inlaysMesh || typeof island.inlayOffset !== 'number') return
+    const dummy = this._scratchDummy
+    const rIn = island.radius * 0.91 * deckScale
+    const sinT = Math.sin(island.theta)
+    const cosT = Math.cos(island.theta)
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2 + Math.PI / 8
+      const lx = Math.sin(a) * rIn
+      const lz = Math.cos(a) * rIn
+      const wx = island.root.position.x + sinT * lz + cosT * lx
+      const wz = island.root.position.z + cosT * lz - sinT * lx
+      dummy.position.set(wx, 0.54, wz)
+      dummy.rotation.set(0, island.theta + a, 0)
+      dummy.scale.set(1, 1, 1)
+      dummy.updateMatrix()
+      this.inlaysMesh.setMatrixAt(island.inlayOffset + k, dummy.matrix)
+    }
   }
 
   clearGroup(group) {
@@ -1946,6 +2039,10 @@ export class Scene3D {
 
   rebuildAggregatedConduits(snap) {
     this.clearGroup(this.conduitsGroup)
+    for (const res of this.conduitResources) {
+      this.dynamicScope.resources.delete(res)
+    }
+    this.conduitResources.clear()
     this.conduitEntries = []
 
     const bots = snap.bots || []
@@ -2043,8 +2140,8 @@ export class Scene3D {
       const colorHex = link.urgency === 2 ? '#ff365f' : link.urgency === 1 ? '#ffb52e' : island.colorHex
       const baseGain = link.inferred ? 0.36 : link.urgency === 2 ? 0.96 : 0.78
       const mesh = createConduit(from, to, colorHex, this.fxTime, stablePhase(`${link.squadId}:${link.hostId}`), baseGain)
-      this.dynamicScope.own(mesh.geometry)
-      this.dynamicScope.own(mesh.material)
+      this.conduitResources.add(this.dynamicScope.own(mesh.geometry))
+      this.conduitResources.add(this.dynamicScope.own(mesh.material))
       this.conduitsGroup.add(mesh)
       this.conduitEntries.push({
         ...link,
@@ -2087,9 +2184,7 @@ export class Scene3D {
       this.camera.far = Math.max(320, Math.round(layout.H * 6))
       this.camera.updateProjectionMatrix()
     }
-    if (this.controls) {
-      this.controls.maxDistance = Math.max(150, Math.round(layout.H * 3.5))
-    }
+    this.ensureCameraBounds(this.getOverviewPreset().dist)
 
     // Shared PBR deck materials in dynamicScope
     const deckArmorMat = this.dynamicScope.own(new THREE.MeshStandardMaterial({ color: 0x101d30, metalness: 0.78, roughness: 0.36 }))
@@ -2120,7 +2215,7 @@ export class Scene3D {
       inlaysMesh.raycast = () => {}
       this.hangarGroup.add(inlaysMesh)
     }
-    const inlayDummy = new THREE.Object3D()
+    this.inlaysMesh = inlaysMesh
     const inlayColor = new THREE.Color()
     let inlayIdx = 0
 
@@ -2199,20 +2294,10 @@ export class Scene3D {
       deckGroup.add(seam)
 
       // 8 perimeter corner inlays in shared InstancedMesh
+      const inlayOffset = inlayIdx
       if (inlaysMesh) {
         inlayColor.set(colorHex)
         for (let k = 0; k < 8; k++) {
-          const a = (k / 8) * Math.PI * 2 + Math.PI / 8
-          const rIn = d * 0.91 * (isCollapsed ? collapsedDeckScale : 1)
-          const lx = Math.sin(a) * rIn
-          const lz = Math.cos(a) * rIn
-          const wx = root.position.x + Math.sin(theta) * lz + Math.cos(theta) * lx
-          const wz = root.position.z + Math.cos(theta) * lz - Math.sin(theta) * lx
-          inlayDummy.position.set(wx, 0.54, wz)
-          inlayDummy.rotation.set(0, theta + a, 0)
-          inlayDummy.scale.set(1, 1, 1)
-          inlayDummy.updateMatrix()
-          inlaysMesh.setMatrixAt(inlayIdx, inlayDummy.matrix)
           inlaysMesh.setColorAt(inlayIdx, inlayColor)
           inlayIdx += 1
         }
@@ -2366,6 +2451,7 @@ export class Scene3D {
         }))
         const trim = new THREE.Mesh(sharedSocketTrimGeo, trimMat)
         trim.rotation.x = -Math.PI / 2
+        trim.rotation.z = Math.PI / 6
         trim.position.y = 0.645
         bay.add(trim)
 
@@ -2531,8 +2617,10 @@ export class Scene3D {
         collapsed: isCollapsed,
         transition: tInit,
         poolIndex: sIdx,
+        inlayOffset,
         beaconPhase: stablePhase(sq.id) * Math.PI * 2
       }
+      this.updateIslandInlayMatrices(islandRec, isCollapsed ? collapsedDeckScale : 1)
       this.squadIslands.set(sq.id, islandRec)
       islandList.push(islandRec)
     })
@@ -2647,8 +2735,8 @@ export class Scene3D {
     })
 
     // Worker Pods & Direct Squad-to-Host Conduits
-    this.lastWorkersSig = JSON.stringify((snap.workers || []).map((w) => [w.id, w.host, w.bot, w.state, w.stalled]))
-    this.lastConduitsSig = ''
+    this.lastWorkersSig = this.computeWorkersSig(snap)
+    this.lastConduitsSig = this.computeConduitsSig(snap, this.lastWorkersSig)
     this.rebuildWorkerPods(snap)
     this.rebuildAggregatedConduits(snap)
 
@@ -2814,6 +2902,7 @@ export class Scene3D {
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
     this.updateCameraViewOffset()
+    this.ensureCameraBounds(this.getOverviewPreset().dist)
     this.renderer.setSize(w, h, false)
     this.refreshSquadFxTargets()
   }
@@ -2878,7 +2967,7 @@ export class Scene3D {
     const hudEl = document.getElementById('live-ops-hud')
     const compactLiveOpsExpanded = compact && hudEl && !hudEl.classList.contains('collapsed')
     const reservedRects = this.getReservedStageRects()
-    const vec = new THREE.Vector3()
+    const vec = this._scratchVec
     const focusedOrSelectedSquadId =
       this.focusedSquadId ||
       (this.selected?.kind === 'squad' ? this.selected.id : this.selected?.kind === 'bot' ? this.selected.squadId : null)
@@ -2892,7 +2981,7 @@ export class Scene3D {
 
       if (entry.kind === 'squad-header') {
         if (compactLiveOpsExpanded) {
-          return { i, visible: false, isSel, isHov, prio: 0, entry, forceUnresolved: true }
+          return { i, visible: false, isSel, isHov, prio: 0, entry }
         }
       } else if (entry.kind === 'bot') {
         const inFocusedSquad = Boolean(focusedOrSelectedSquadId && entry.squadId === focusedOrSelectedSquadId)
@@ -3069,9 +3158,10 @@ export class Scene3D {
       this.magiBarrier.visible = !(u.uGain.value < 0.005 && this.coreTargetGain === 0)
     }
 
-    // Animate Squad Islands (fold/expand transitions, beacons, barriers, pools)
+    // Animate Squad Islands (fold/expand transitions, beacons, barriers, pools, inlays)
     let poolDirty = false
-    const poolDummy = this.islandPools ? new THREE.Object3D() : null
+    let inlaysDirty = false
+    const poolDummy = this._scratchDummy
     for (const island of this.squadIslands.values()) {
       const targetT = island.collapsed ? 1 : 0
       if (Math.abs(island.transition - targetT) > 0.0005) {
@@ -3090,7 +3180,11 @@ export class Scene3D {
         const bRad = (island.radius + 0.45) * deckScale
         const bH = Math.max(7.1, island.radius * 1.15)
         island.barrierMesh.scale.set(bRad, bH, bRad)
-        if (this.islandPools && poolDummy) {
+        if (this.inlaysMesh) {
+          this.updateIslandInlayMatrices(island, deckScale)
+          inlaysDirty = true
+        }
+        if (this.islandPools) {
           const pr = island.radius * deckScale * 1.42
           poolDummy.position.set(island.root.position.x, 0.015, island.root.position.z)
           poolDummy.rotation.set(-Math.PI / 2, 0, 0)
@@ -3114,6 +3208,9 @@ export class Scene3D {
     }
     if (poolDirty && this.islandPools) {
       this.islandPools.instanceMatrix.needsUpdate = true
+    }
+    if (inlaysDirty && this.inlaysMesh) {
+      this.inlaysMesh.instanceMatrix.needsUpdate = true
     }
 
     for (const ab of this.animatedBots) {

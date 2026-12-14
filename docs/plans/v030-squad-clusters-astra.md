@@ -1,9 +1,9 @@
 # Cyber HQ 3D v0.3.0 Design Blueprint
 
-**Code name:** GeoFront Ascension  
-**Target:** Cyber HQ 3D - Mecha Command OS  
-**Baseline:** v0.2.0  
-**Primary surfaces:** 1920x1080 wallboard and 544x1020 Orca sidebar  
+**Code name:** GeoFront Ascension
+**Target:** Cyber HQ 3D - Mecha Command OS
+**Baseline:** v0.2.0
+**Primary surfaces:** 1920x1080 wallboard and 544x1020 Orca sidebar
 **Rendering:** Bundled Three.js r187, WebGL2, Sculta-3D 0.4.6
 
 ## Part 1 - Visual criticism and design vision

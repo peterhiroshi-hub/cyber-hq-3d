@@ -1,5 +1,5 @@
 import { Scene3D } from './scene3d.mjs'
-import { CommandDrawer, esc, renderSquadDockCard, bindSquadDock, isSquadBlocked } from './drawer.mjs'
+import { CommandDrawer, esc, cssEsc, renderSquadDockCard, bindSquadDock, isSquadBlocked } from './drawer.mjs'
 
 const orca = window.orca
 const urlParams = new URLSearchParams(window.location.search || '')
@@ -217,7 +217,9 @@ if (window.innerWidth <= 780) {
 function renderSquadRail(unresolvedHeaders = []) {
   const rail = document.getElementById('squad-rail')
   if (!rail) return
-  if (!Array.isArray(unresolvedHeaders) || unresolvedHeaders.length === 0) {
+  const hud = document.getElementById('live-ops-hud')
+  const compactLiveOpsExpanded = window.innerWidth <= 780 && Boolean(hud && !hud.classList.contains('collapsed'))
+  if (!Array.isArray(unresolvedHeaders) || unresolvedHeaders.length === 0 || compactLiveOpsExpanded) {
     rail.hidden = true
     rail.innerHTML = ''
     return
@@ -236,9 +238,15 @@ function renderSquadRail(unresolvedHeaders = []) {
   }).join('')
 }
 
+let squadSyncQueued = false
 function syncSquadControls() {
-  if (latestSnap) renderLiveOpsHud(latestSnap)
-  drawer.renderActiveSurface()
+  if (squadSyncQueued) return
+  squadSyncQueued = true
+  queueMicrotask(() => {
+    squadSyncQueued = false
+    if (latestSnap) renderLiveOpsHud(latestSnap)
+    drawer.renderActiveSurface()
+  })
 }
 
 const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, () => refreshNow(), {
@@ -246,6 +254,9 @@ const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, 
   onOpenIntent: () => openIntentModal(),
   onInspectEntity: (pick) => {
     if (!pick) return
+    if (activeView !== 'theater') {
+      setActiveView('theater')
+    }
     const label = `${String(pick.kind || 'NODE').toUpperCase()} · ${pick.botName || pick.label || pick.id}`
     document.getElementById('selected-label').textContent = label
     if (drawerEl.classList.contains('collapsed')) {
@@ -456,12 +467,17 @@ function ensureHudDockBound(body) {
           subject: 'Squad Mission',
           body: text
         })
-        hudBroadcastReceipts.set(id, Array.isArray(res?.receipts) ? res.receipts : [])
-        if (res?.ok) {
+        const receipts = Array.isArray(res?.receipts) ? res.receipts : []
+        hudBroadcastReceipts.set(id, receipts)
+        const allOk = Boolean(res?.ok) && receipts.length > 0 && receipts.every((r) => r.ok)
+        if (allOk) {
           hudBroadcastDrafts.delete(id)
           showToast('Squad broadcast sent')
         } else {
-          showToast('Partial or failed Squad broadcast — draft preserved')
+          const okCount = receipts.filter((r) => r.ok).length
+          showToast(receipts.length > 0
+            ? `Partial Squad broadcast (${okCount}/${receipts.length}) — draft preserved`
+            : (res?.detail || 'Squad broadcast failed — draft preserved'))
         }
       } finally {
         hudPendingSquads.delete(id)
@@ -469,7 +485,7 @@ function ensureHudDockBound(body) {
       }
     }),
     'confirm-assign': ({ id, card }) => runUiAction(async () => {
-      const selEl = card.querySelector(`[data-squad-assign-select="${CSS.escape(id)}"]`)
+      const selEl = card.querySelector(`[data-squad-assign-select="${cssEsc(id)}"]`)
       const botId = selEl?.value || ''
       if (!botId) {
         showToast('Select a Bot to assign')
@@ -649,6 +665,7 @@ function renderLiveOpsHud(snap, force = false) {
 
 function syncIntentModalTargets(snap) {
   const sel = document.getElementById('intent-target-id')
+  if (!sel || document.activeElement === sel) return
   const mode = document.getElementById('intent-target-type').value
   const prevVal = sel.value
   if (mode === 'host') {

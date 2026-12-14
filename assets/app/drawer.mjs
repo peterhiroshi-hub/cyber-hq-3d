@@ -95,7 +95,7 @@ function encodeUtf8Base64(str) {
   return btoa(bin)
 }
 
-function cssEsc(val) {
+export function cssEsc(val) {
   if (typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.escape === 'function') {
     return globalThis.CSS.escape(String(val ?? ''))
   }
@@ -474,7 +474,6 @@ export class CommandDrawer {
       },
       fold: ({ id }) => {
         this.onFoldSquad(id)
-        this.renderActiveSurface()
       },
       host: ({ button }) => {
         const hostId = button.dataset.hostId
@@ -490,6 +489,9 @@ export class CommandDrawer {
         const edKey = `${surface}:${id}`
         const next = this.inlineEditors.get(edKey) === 'broadcast' ? null : 'broadcast'
         this.inlineEditors.set(edKey, next)
+        if (next !== 'broadcast') {
+          this.dirtyFields.delete(`dock-bcast-${surface}-${id}`)
+        }
         this.renderActiveSurface()
       },
       assign: ({ id, surface }) => {
@@ -499,7 +501,12 @@ export class CommandDrawer {
         this.renderActiveSurface()
       },
       'close-inline': ({ id, surface }) => {
-        this.inlineEditors.delete(`${surface}:${id}`)
+        const edKey = `${surface}:${id}`
+        const prev = this.inlineEditors.get(edKey)
+        this.inlineEditors.delete(edKey)
+        if (prev === 'broadcast') {
+          this.dirtyFields.delete(`dock-bcast-${surface}-${id}`)
+        }
         this.renderActiveSurface()
       },
       draft: ({ id, value }) => {
@@ -523,12 +530,16 @@ export class CommandDrawer {
           })
           const receipts = Array.isArray(res?.receipts) ? res.receipts : []
           this.broadcastReceipts.set(id, receipts)
-          if (res?.ok) {
+          const allOk = Boolean(res?.ok) && receipts.length > 0 && receipts.every((r) => r.ok)
+          if (allOk) {
             this.broadcastDrafts.delete(id)
             this.dirtyFields.delete(`dock-bcast-${surface}-${id}`)
             this.toast('Squad broadcast sent')
           } else {
-            this.toast('Partial or failed Squad broadcast — draft preserved')
+            const okCount = receipts.filter((r) => r.ok).length
+            this.toast(receipts.length > 0
+              ? `Partial Squad broadcast (${okCount}/${receipts.length}) — draft preserved`
+              : (res?.detail || 'Squad broadcast failed — draft preserved'))
           }
         } finally {
           this.pendingSquadActions.delete(id)
@@ -1349,11 +1360,9 @@ export class CommandDrawer {
     container.querySelector('#btn-fleet-intent')?.addEventListener('click', () => this.onOpenIntent())
     container.querySelector('#btn-fleet-fold-idle')?.addEventListener('click', () => {
       this.onFoldIdle()
-      this.renderFleetView()
     })
     container.querySelector('#btn-fleet-expand-all')?.addEventListener('click', () => {
       this.onExpandAll()
-      this.renderFleetView()
     })
 
     const subEl = container.querySelector('#fleet-sub-content')
@@ -1479,21 +1488,6 @@ export class CommandDrawer {
         this.toast(res?.detail || 'Rex term launched')
         this.onRefresh()
       }))
-    }
-    for (const el of subEl.querySelectorAll('[data-f-open-bot]')) {
-      el.addEventListener('click', () => this.safeRun(async () => {
-        const res = await this.apiRequest('hq3d.openBotChat', { botName: el.dataset.fOpenBot })
-        this.toast(res?.detail || 'Opened Bot chat')
-      }))
-    }
-    for (const el of subEl.querySelectorAll('[data-f-inspect-bot]')) {
-      el.addEventListener('click', () => {
-        const b = bots.find((x) => x.id === el.dataset.fInspectBot)
-        if (b) {
-          this.onInspectEntity({ kind: 'bot', id: b.id, botName: b.name })
-          this.onOpenView('theater')
-        }
-      })
     }
   }
 
@@ -2091,11 +2085,12 @@ export class CommandDrawer {
       </div>
 
       ${squads.map((sq) => {
+        const safeColor = /^#[0-9a-f]{6}$/i.test(sq.colorHex || '') ? sq.colorHex : '#00e5ff'
         const assignable = bots.filter((b) => !sq.botIds.includes(b.id) && (sq.id !== 'squad-command' || b.role === 'copilot'))
         return `
         <div class="card" style="margin-bottom:10px" data-sq="${esc(sq.id)}">
           <div class="card-title">
-            <span style="color:${esc(sq.colorHex)}">${esc(sq.name)} (${sq.botIds.length})</span>
+            <span style="color:${safeColor}">${esc(sq.name)} (${sq.botIds.length})</span>
             <div class="row">
               <button class="btn sm" data-sq-forge="${esc(sq.id)}">Studio</button>
               <button class="btn sm" data-sq-rename="${esc(sq.id)}">Rename</button>
@@ -2144,11 +2139,9 @@ export class CommandDrawer {
 
     targetEl.querySelector('#btn-sq-fold-idle')?.addEventListener('click', () => {
       this.onFoldIdle()
-      this.renderActiveSurface()
     })
     targetEl.querySelector('#btn-sq-expand-all')?.addEventListener('click', () => {
       this.onExpandAll()
-      this.renderActiveSurface()
     })
 
     targetEl.querySelector('#btn-create-squad')?.addEventListener('click', () => this.safeRun(async () => {

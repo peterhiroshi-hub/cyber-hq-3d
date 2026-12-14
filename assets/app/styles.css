@@ -1100,7 +1100,45 @@ body.theme-eva .stage-wrap {
 }
 
 .squad-rail {
+  position: absolute;
+  z-index: 9;
+  top: 44px;
+  right: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  max-width: min(440px, calc(100% - 340px));
+  max-height: 92px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.squad-rail[hidden] {
   display: none;
+}
+
+.squad-rail button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 8px;
+  color: var(--geo-text);
+  background: rgba(6, 16, 30, 0.94);
+  border: 1px solid var(--geo-line);
+  border-left: 3px solid var(--squad, var(--accent));
+  border-radius: 5px;
+  cursor: pointer;
+  font: 600 11px/1.25 var(--mono);
+}
+
+.squad-rail .squad-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
 }
 
 .squad-global-actions {

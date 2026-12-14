@@ -598,9 +598,15 @@ export class OrcaKernelService {
       }
       const purpose = purposeByBot.get(bot.id) || ''
       if (isCreativeRole(bot.name, purpose)) {
-        const excludedFromVs = videoStudioId ? (existingById.get(videoStudioId)?.excludedBotIds || []).includes(bot.id) : true
-        const target = videoStudioId && !excludedFromVs ? videoStudioId : 'squad-creative'
-        claim(bot.id, target)
+        const excludedFromVs = videoStudioId ? (existingById.get(videoStudioId)?.excludedBotIds || []).includes(bot.id) : false
+        const excludedFromCreative = (existingById.get('squad-creative')?.excludedBotIds || []).includes(bot.id)
+        if (videoStudioId) {
+          if (!excludedFromVs && !excludedFromCreative) {
+            claim(bot.id, videoStudioId)
+          }
+        } else if (!excludedFromCreative) {
+          claim(bot.id, 'squad-creative')
+        }
       }
     }
 
@@ -675,14 +681,17 @@ export class OrcaKernelService {
         sqId = asciiSlug ? `sq-${asciiSlug}-${hash}` : `sq-${hash}`
       }
       if (excludeSquadIds.has(sqId)) continue
+      const excluded = new Set(existingById.get(sqId)?.excludedBotIds || [])
+      const eligibleList = list.filter((b) => !excluded.has(b.id))
+      if (eligibleList.length < 2) continue
       usedIds.add(sqId)
-      const rawToken = list[0].name.trim().split(/[\s_-]+/)[0] || key
+      const rawToken = eligibleList[0].name.trim().split(/[\s_-]+/)[0] || key
       prefixDefs.set(sqId, {
         id: sqId,
         name: `${capitalizeFirst(rawToken)} Squad`,
-        blueprintId: defaultBlueprintForRole(list[0]?.role || 'delivery', themeMode)
+        blueprintId: defaultBlueprintForRole(eligibleList[0]?.role || 'delivery', themeMode)
       })
-      for (const b of list) claim(b.id, sqId)
+      for (const b of eligibleList) claim(b.id, sqId)
     }
 
     // Priority 7: Operations Reserve fallback
@@ -1286,10 +1295,13 @@ export class OrcaKernelService {
           return { ok: false, squads, detail: 'Invalid Squad or Bot' }
         }
         const resolved = resolveBot(input.botId)
-        const targetBotId = resolved?.id || input.botId
-        if (sq.id === 'squad-command' && resolved && resolved.role !== 'copilot') {
+        if (context.bots && !resolved) {
+          return { ok: false, squads, detail: `Unknown Bot: ${input.botId}` }
+        }
+        if (sq.id === 'squad-command' && (!resolved || resolved.role !== 'copilot')) {
           return { ok: false, squads, detail: 'Command Wing accepts copilot Bots only' }
         }
+        const targetBotId = resolved?.id || input.botId
         for (const s of next) {
           s.botIds = s.botIds.filter((b) => b !== targetBotId)
           s.manualBotIds = (s.manualBotIds || []).filter((b) => b !== targetBotId)
@@ -1333,6 +1345,8 @@ export class OrcaKernelService {
             next.push(opsSq)
           }
           if (!opsSq.botIds.includes(targetBotId)) opsSq.botIds.push(targetBotId)
+          if (!opsSq.manualBotIds) opsSq.manualBotIds = []
+          if (!opsSq.manualBotIds.includes(targetBotId)) opsSq.manualBotIds.push(targetBotId)
           opsSq.memberCount = opsSq.botIds.length
         }
         return { ok: true, squads: next, detail: `Ejected ${resolved?.name || targetBotId} from ${sq.name}` }

@@ -93,6 +93,7 @@ import {
 } from './telemetry.ts'
 
 const STORAGE_SQUADS_KEY = 'hq3d.squads.v1'
+const STORAGE_DISBANDED_SQUADS_KEY = 'hq3d.disbandedSquads.v1'
 const STORAGE_THEME_KEY = 'hq3d.themeMode.v1'
 const STORAGE_MODELS_KEY = 'hq3d.customModels.v1'
 const STORAGE_BOT_MODELS_KEY = 'hq3d.botModels.v1'
@@ -135,6 +136,10 @@ function stripPrivateSquadFields(squads: TeamSquadConfig[]): TeamSquadConfig[] {
   return squads.map(({ manualBotIds: _m, excludedBotIds: _e, ...sq }) => sq)
 }
 
+function sanitizeSquadsForStorage(squads: TeamSquadConfig[]): TeamSquadConfig[] {
+  return squads.map(({ workingCount: _w, needsYouCount: _n, leaderBotId: _l, memberCount: _c, ...sq }) => sq)
+}
+
 function parseCookieValue(cookieHeader: string | undefined, name: string): string {
   if (!cookieHeader) return ''
   for (const part of cookieHeader.split(';')) {
@@ -164,6 +169,18 @@ function isGenericBotTitle(raw: string | null | undefined, botName: string, dirN
   const s = (raw || '').trim().toLowerCase()
   if (!s) return true
   return s === botName.toLowerCase() || s === dirName.toLowerCase()
+}
+
+export function matchesNeedsYouForBot(
+  ny: { botId?: string | null; bot: string },
+  bot: { id: string; name: string },
+  validBotIds: Set<string>,
+  botNameCounts: Map<string, number>
+): boolean {
+  if (ny.botId && validBotIds.has(ny.botId)) {
+    return ny.botId === bot.id
+  }
+  return botNameCounts.get(bot.name) === 1 ? ny.bot === bot.name : false
 }
 
 export function buildPanelPushSnapshot(snap: Hq3dSnapshot): Record<string, unknown> {
@@ -353,14 +370,18 @@ export class CyberHq3dRuntime {
       this.wallToken = this.wallToken || crypto.randomBytes(24).toString('hex')
       return
     }
-    const [rawSquads, rawTheme, rawModels, rawBotModels, rawToken] = await Promise.all([
+    const [rawSquads, rawDisbanded, rawTheme, rawModels, rawBotModels, rawToken] = await Promise.all([
       this.orca.storage.get<TeamSquadConfig[]>(STORAGE_SQUADS_KEY).catch(() => undefined),
+      this.orca.storage.get<string[]>(STORAGE_DISBANDED_SQUADS_KEY).catch(() => undefined),
       this.orca.storage.get<ThemeDoctrine>(STORAGE_THEME_KEY).catch(() => undefined),
       this.orca.storage.get<StoredCustomModel[]>(STORAGE_MODELS_KEY).catch(() => undefined),
       this.orca.storage.get<Record<string, { blueprintId?: BlueprintId; customModelKey?: string | null }>>(STORAGE_BOT_MODELS_KEY).catch(() => undefined),
       this.orca.storage.get<string>(STORAGE_WALL_TOKEN_KEY).catch(() => undefined)
     ])
     if (Array.isArray(rawSquads)) this.squads = rawSquads
+    if (Array.isArray(rawDisbanded)) {
+      this.disbandedSquadIds = new Set(rawDisbanded.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    }
     if (rawTheme === 'hybrid' || rawTheme === 'gundam' || rawTheme === 'eva') {
       this.themeMode = rawTheme
       this.hasPersistedTheme = true
@@ -384,8 +405,13 @@ export class CyberHq3dRuntime {
   }
 
   private async saveSquads(next: TeamSquadConfig[]): Promise<void> {
-    this.squads = next
-    await this.orca?.storage?.set(STORAGE_SQUADS_KEY, next).catch(() => undefined)
+    const clean = sanitizeSquadsForStorage(next)
+    this.squads = clean
+    await this.orca?.storage?.set(STORAGE_SQUADS_KEY, clean).catch(() => undefined)
+  }
+
+  private async saveDisbandedSquads(): Promise<void> {
+    await this.orca?.storage?.set(STORAGE_DISBANDED_SQUADS_KEY, [...this.disbandedSquadIds]).catch(() => undefined)
   }
 
   private async saveCustomModels(): Promise<void> {
@@ -1053,12 +1079,7 @@ export class CyberHq3dRuntime {
         activeW[0]?.progressPct ??
         (typeof matchedRexWorking?.oscProgress === 'number' ? matchedRexWorking.oscProgress : null)
 
-      const ownNy = needsYou.filter((ny) => {
-        if (ny.botId && validBotIds.has(ny.botId)) {
-          return ny.botId === b.id
-        }
-        return botNameCounts.get(b.name) === 1 ? ny.bot === b.name : ny.bot === b.name
-      })
+      const ownNy = needsYou.filter((ny) => matchesNeedsYouForBot(ny, b, validBotIds, botNameCounts))
       b.needsYouCount = ownNy.length
       b.needsYouSummary = ownNy[0]?.title || null
     }
@@ -1577,6 +1598,7 @@ export class CyberHq3dRuntime {
         if (res.ok) {
           if (input.action === 'disband' && input.squadId) {
             this.disbandedSquadIds.add(input.squadId)
+            await this.saveDisbandedSquads()
           }
           await this.saveSquads(res.squads)
           await this.refreshSnapshot()
