@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "cyber-hq-3d",
   "name": "Cyber HQ 3D · Mecha Command OS",
-  "version": "0.2.0",
-  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js Studio PBR: Gundam x EVA 3D Command Theater with PMREM IBL & Squad Hangar Sectors, 4-view UI (3D Theater, Fleet & Ops, Rex War Room, Sculta CAD Studio), multi-host & active Bot telemetry, Knowledge Orbitals, and full Orca-kernel control.",
+  "version": "0.3.0",
+  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js Studio PBR: GeoFront Ascension Squad Hangar Islands with elevated Commander Podiums, custom GLSL AT-Field & tactical radar shaders, aggregated Squad-to-Host plasma conduits, Squad-first 2D Dock & compact sidebar rail, Rex War Room, and Sculta CAD Studio.",
   "author": {
     "name": "peterhiroshi-hub",
     "url": "https://github.com/peterhiroshi-hub"

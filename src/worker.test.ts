@@ -4,8 +4,8 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { OrcaKernelService, defaultBlueprintForRole, inferBotRole } from './orca-kernel.ts'
-import type { BotNodeInfo, Hq3dSnapshot, WorkerNodeInfo } from './protocol.ts'
+import { OrcaKernelService, defaultBlueprintForRole, enrichSquads, inferBotRole, isCreativeRole } from './orca-kernel.ts'
+import type { BotNodeInfo, Hq3dSnapshot, TeamSquadConfig, WorkerNodeInfo } from './protocol.ts'
 import { SCULTA_BLUEPRINTS, SCULTA_STUDIO_PRESETS, renderBlueprintScript, renderShowcasePresetScript } from './sculta-blueprints.ts'
 import { ScultaKernel, assertValidGlb } from './sculta-engine.ts'
 import {
@@ -35,13 +35,14 @@ import {
   sanitizeActiveTitle,
   unwrapOrcaCliEnvelope
 } from './telemetry.ts'
-import { CyberHq3dRuntime, buildPanelPushSnapshot } from './worker.ts'
+import { CyberHq3dRuntime, buildPanelPushSnapshot, fitsPanelBudget } from './worker.ts'
 
-describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
+describe('1. Sculta-3D WASM CAD Engine & All 14 Parametric Blueprints', () => {
   const kernel = new ScultaKernel()
 
-  it('compiles all 13 Sculta-Pipe blueprints strictly watertight with valid glTF headers and SHA-256 caching', async () => {
-    assert.equal(SCULTA_BLUEPRINTS.length, 13)
+  it('compiles all 14 Sculta-Pipe blueprints strictly watertight with valid glTF headers and SHA-256 caching', async () => {
+    assert.equal(SCULTA_BLUEPRINTS.length, 14)
+    assert.equal(SCULTA_STUDIO_PRESETS.length, 17)
     kernel.clearCache()
 
     for (const bp of SCULTA_BLUEPRINTS) {
@@ -120,6 +121,39 @@ describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
     await assert.rejects(() => kernel.compileScriptToGlb('   ', { strict: true }))
     const oversized = 'body = box(1,1,1)\n' + '// '.padEnd(65 * 1024, 'a')
     await assert.rejects(() => kernel.exportCustomModel(oversized, 'glb', { strict: true }), /64 KiB/)
+  })
+
+  it('squad beacon has four exact flush contacts', async () => {
+    const sculta = new ScultaKernel()
+    const engine = await sculta.getEngine()
+    const code = renderBlueprintScript('squad-beacon', '#00f0ff')
+    const session = engine.createSession()
+    try {
+      const obs = session.eval(code, { strict: true })
+      assert.equal(obs.ok, true)
+      assert.equal(Object.keys(obs.parts).length, 5)
+      for (const inv of Object.values(obs.parts)) {
+        assert.equal(inv.watertight, true)
+        assert.equal(inv.non_manifold_edges, 0)
+        assert.equal(inv.boundary_edges, 0)
+      }
+      const lint = session.lint({ includeRawBox: true })
+      assert.equal(lint.clean, true)
+      assert.equal(lint.findings.length, 0)
+      const contacts = lint.contacts || []
+      assert.equal(contacts.length, 4)
+      for (const contact of contacts) {
+        assert.equal(contact.kind, 'FlushContact')
+        assert.equal(contact.min_distance, 0)
+      }
+      const compiled = await sculta.compileScriptToGlb(code, { strict: true })
+      assertValidGlb(compiled.glb)
+      assert.equal(compiled.invariants.boundaryEdges, 0)
+      assert.equal(compiled.diagnostics.lintClean, true)
+    } finally {
+      session.free()
+      sculta.dispose()
+    }
   })
 })
 
@@ -1130,20 +1164,34 @@ fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group
       const instGltf = JSON.parse(instGltfText) as { nodes?: unknown[] }
       assert.ok((instGltf.nodes?.length || 0) >= 4, 'single-part + inst() GLB must retain main part and all 3 instances')
 
-      // hq3d.getModelBundle batch RPC & maxBytes truncation
-      const bundleRes = (await runtime.handleRpc('hq3d.getModelBundle', {
-        specs: [
-          { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
-          { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
-          { blueprintId: 'worker-pod', colorHex: '#00ff9d' }
-        ],
-        maxBytes: 720 * 1024
-      })) as { ok: boolean; models: Record<string, { ok: boolean; glbBase64?: string }> }
-      assert.equal(bundleRes.ok, true)
-      assert.equal(bundleRes.models['bp:nerv-magi-core:#ff6b00']?.ok, true)
-      assert.equal(bundleRes.models['bp:ramiel-octahedron:#00d4ff']?.ok, true)
-      assert.equal(bundleRes.models['bp:worker-pod:#00ff9d']?.ok, true)
-      assertValidGlb(Buffer.from(bundleRes.models['bp:worker-pod:#00ff9d']?.glbBase64 || '', 'base64'))
+      // hq3d.getModelBundle batch RPC & 192 KiB bounded multi-batch reassembly
+      const bundleSpecs = [
+        { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
+        { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
+        { blueprintId: 'worker-pod', colorHex: '#00ff9d' },
+        { blueprintId: 'squad-beacon', colorHex: '#00f0ff' }
+      ]
+      const collectedModels: Record<string, { ok: boolean; glbBase64?: string; chunkRequired?: boolean; sha256?: string; totalBytes?: number; chunkSize?: number }> = {}
+      let queue = [...bundleSpecs]
+      let batches = 0
+      while (queue.length > 0 && batches < 8) {
+        batches += 1
+        const res = (await runtime.handleRpc('hq3d.getModelBundle', {
+          specs: queue,
+          maxBytes: 192 * 1024
+        })) as { ok: boolean; models: typeof collectedModels; truncated?: boolean }
+        assert.equal(res.ok, true)
+        assert.ok(Buffer.byteLength(JSON.stringify(res), 'utf8') < 192 * 1024, 'model bundle must stay strictly under 192 KiB')
+        Object.assign(collectedModels, res.models)
+        queue = queue.filter((sp) => !Object.hasOwn(res.models, `bp:${sp.blueprintId}:${sp.colorHex}`))
+        if (!res.truncated) break
+      }
+      assert.equal(queue.length, 0)
+      for (const sp of bundleSpecs) {
+        const entry = collectedModels[`bp:${sp.blueprintId}:${sp.colorHex}`]
+        assert.equal(entry?.ok, true)
+        assertValidGlb(Buffer.from(entry?.glbBase64 || '', 'base64'))
+      }
     } finally {
       await runtime.dispose()
       await fs.rm(tmpBots, { recursive: true, force: true })
@@ -1499,18 +1547,30 @@ fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group
         assert.ok(alpha.activeSessionTitle?.includes('Ship v0.2.0 telemetry polish'))
         assert.equal(containsUnredactedSecret(alpha.activeSessionTitle || ''), false)
 
-        const carrierBundle = (await runtime.handleRpc('hq3d.getModelBundle', {
-          specs: [
-            { blueprintId: 'host-carrier', colorHex: '#22d3ee' },
-            { blueprintId: 'host-carrier', colorHex: '#ef4444' },
-            { blueprintId: 'host-carrier', colorHex: '#38bdf8' },
-            { blueprintId: 'host-carrier', colorHex: '#475569' }
-          ],
-          maxBytes: 720 * 1024
-        })) as { ok: boolean; models: Record<string, { ok: boolean; glbBase64?: string }> }
-        assert.equal(carrierBundle.ok, true)
+        const carrierSpecs = [
+          { blueprintId: 'host-carrier', colorHex: '#22d3ee' },
+          { blueprintId: 'host-carrier', colorHex: '#ef4444' },
+          { blueprintId: 'host-carrier', colorHex: '#38bdf8' },
+          { blueprintId: 'host-carrier', colorHex: '#475569' }
+        ]
+        const reassembled: Record<string, { ok: boolean; glbBase64?: string }> = {}
+        let pendingCarriers = [...carrierSpecs]
+        let batchCalls = 0
+        while (pendingCarriers.length > 0 && batchCalls < 8) {
+          batchCalls += 1
+          const carrierBundle = (await runtime.handleRpc('hq3d.getModelBundle', {
+            specs: pendingCarriers,
+            maxBytes: 192 * 1024
+          })) as { ok: boolean; models: Record<string, { ok: boolean; glbBase64?: string }>; truncated?: boolean }
+          assert.equal(carrierBundle.ok, true)
+          assert.ok(Buffer.byteLength(JSON.stringify(carrierBundle), 'utf8') < 192 * 1024)
+          Object.assign(reassembled, carrierBundle.models)
+          pendingCarriers = pendingCarriers.filter((sp) => !Object.hasOwn(carrierBundle.models, `bp:${sp.blueprintId}:${sp.colorHex}`))
+          if (!carrierBundle.truncated) break
+        }
+        assert.ok(batchCalls >= 2, '4 host-carrier GLBs must reassemble across multiple bounded batches')
         for (const color of ['#22d3ee', '#ef4444', '#38bdf8', '#475569']) {
-          const entry = carrierBundle.models[`bp:host-carrier:${color}`]
+          const entry = reassembled[`bp:host-carrier:${color}`]
           assert.equal(entry?.ok, true, `expected host-carrier ${color} bundle entry to succeed`)
           assertValidGlb(Buffer.from(entry?.glbBase64 || '', 'base64'))
         }
@@ -1519,6 +1579,225 @@ fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('8. v0.3.0 GeoFront Ascension: Semantic Clustering, Migration, Leadership & 200 KiB Budgets', () => {
+  const makeTestBot = (id: string, name: string, overrides: Partial<BotNodeInfo> = {}): BotNodeInfo => {
+    const role = overrides.role ?? inferBotRole(name)
+    return {
+      id,
+      dirName: overrides.dirName || id,
+      name,
+      shortName: name.slice(0, 14),
+      squadId: 'squad-command',
+      squadName: 'Command Wing',
+      role,
+      botHost: 'local',
+      primaryHost: 'local',
+      targetHosts: [],
+      agent: 'codex',
+      state: 'idle',
+      chatsCount: 0,
+      workspaceId: null,
+      workspacePath: null,
+      activeDispatchCount: 0,
+      activeSessionTitle: null,
+      activeToolName: null,
+      lastActivityAt: null,
+      needsYouCount: 0,
+      needsYouSummary: null,
+      progressPct: null,
+      blueprintId: defaultBlueprintForRole(role, 'hybrid'),
+      ...overrides
+    }
+  }
+
+  it('classifies creative roles via Unicode escapes and bounded English terms without false positives', () => {
+    assert.equal(isCreativeRole('VideoStudio Editor'), true)
+    assert.equal(isCreativeRole('AE Motion Lead'), true)
+    assert.equal(isCreativeRole('LUT Colorist'), true)
+    assert.equal(isCreativeRole('DaVinci Studio'), true)
+    assert.equal(isCreativeRole('\u521b\u610f\u603b\u76d1'), true)
+    assert.equal(isCreativeRole('\u8fbe\u82ac\u5947\u8c03\u8272\u5e08'), true)
+    assert.equal(isCreativeRole('\u5f71\u89c6\u526a\u8f91\u52a8\u6548'), true)
+    assert.equal(isCreativeRole('Bot Alpha', '\u89c6\u9891\u526a\u8f91'), true)
+
+    // Bounded token checks: "ae" and "lut" must not match inside longer words
+    assert.equal(isCreativeRole('Aerospace Lead'), false)
+    assert.equal(isCreativeRole('Salute Ops'), false)
+    assert.equal(isCreativeRole('Backend Delivery'), false)
+  })
+
+  it('keeps Command Wing Copilot-only, assigns creative bots to VideoStudio or Creative Studio, and enforces 7-priority precedence', () => {
+    const svc = new OrcaKernelService({ orcaBin: null, rexBin: null, wikiBin: null })
+    const bots: BotNodeInfo[] = [
+      makeTestBot('b-cop', 'HQ Copilot'),
+      makeTestBot('b-aiden', 'Aiden Delivery'),
+      makeTestBot('b-ai', 'AI Researcher'),
+      makeTestBot('b-vid1', '\u8fbe\u82ac\u5947\u8c03\u8272'),
+      makeTestBot('b-vid2', 'Motion Graphics AE'),
+      makeTestBot('b-alpha-cr', 'Alpha Creative'),
+      makeTestBot('b-grp-cr', 'Studio Colorist'),
+      makeTestBot('b-uni-1', '\u6d4b\u8bd5 Alpha'),
+      makeTestBot('b-uni-2', '\u6d4b\u8bd5 Beta')
+    ]
+    const purposeMap = new Map<string, string>([
+      ['b-alpha-cr', 'Creative motion post'],
+      ['b-grp-cr', 'Colorist']
+    ])
+
+    // Case A: VideoStudio group exists -> ungrouped creative bots route to VideoStudio, explicit group bots stay in owning group
+    const groupsWithVs = [
+      { dirName: 'group-ai-team', botId: 'g-ai', name: 'AI Core', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-alpha-team', botId: 'g-alpha', name: 'Alpha Squad', agent: 'codex', purpose: '', isGroup: true, members: ['b-grp-cr'], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-video-studio', botId: 'g-vs', name: 'VideoStudio', agent: 'codex', purpose: '', isGroup: true, members: ['b-vid1'], memoryLines: 0, hasSoul: false, skillCount: 0 }
+    ]
+
+    const squadsA = svc.deriveInitialSquads(bots, groupsWithVs, [], 'hybrid', purposeMap)
+    const cmdA = squadsA.find((s) => s.id === 'squad-command')!
+    assert.deepEqual(cmdA.botIds, ['b-cop'], 'Command Wing must only contain copilot Bots')
+
+    const vsSq = squadsA.find((s) => s.id === 'sq-group-video-studio')!
+    assert.ok(vsSq.botIds.includes('b-vid1'))
+    assert.ok(vsSq.botIds.includes('b-vid2'))
+    assert.ok(vsSq.botIds.includes('b-alpha-cr'), 'ungrouped creative bot must route to VideoStudio over group-prefix')
+    assert.equal(squadsA.some((s) => s.id === 'squad-creative'), false, 'Creative Studio must not appear when VideoStudio exists')
+
+    // Explicit group membership beats creative classification
+    const alphaSq = squadsA.find((s) => s.id === 'sq-group-alpha-team')!
+    assert.ok(alphaSq.botIds.includes('b-grp-cr'))
+
+    // Token boundary: group-ai-team must claim "AI Researcher" but NOT "Aiden Delivery"
+    const aiSq = squadsA.find((s) => s.id === 'sq-group-ai-team')!
+    assert.ok(aiSq.botIds.includes('b-ai'))
+    assert.equal(aiSq.botIds.includes('b-aiden'), false)
+    const opsSq = squadsA.find((s) => s.id === 'squad-operations')!
+    assert.ok(opsSq.botIds.includes('b-aiden'))
+
+    // Unicode-only prefix creates non-empty hashed sq-<hex> ID
+    const uniSq = squadsA.find((s) => s.botIds.includes('b-uni-1') && s.botIds.includes('b-uni-2'))!
+    assert.ok(uniSq)
+    assert.match(uniSq.id, /^sq-[a-f0-9]{8}$/)
+
+    // Case B: No VideoStudio group -> ungrouped creative bots enter Creative Studio
+    const squadsB = svc.deriveInitialSquads(bots, groupsWithVs.slice(0, 2), [], 'hybrid', purposeMap)
+    const crSq = squadsB.find((s) => s.id === 'squad-creative')!
+    assert.ok(crSq)
+    assert.ok(crSq.botIds.includes('b-vid1'))
+    assert.ok(crSq.botIds.includes('b-vid2'))
+    assert.ok(crSq.botIds.includes('b-alpha-cr'))
+  })
+
+  it('migrates v0.2.0 layouts, preserves manualBotIds & exclusions, rejects non-copilots in Command Wing, and enriches leaders', () => {
+    const svc = new OrcaKernelService({ orcaBin: null, rexBin: null, wikiBin: null })
+    const bots: BotNodeInfo[] = [
+      makeTestBot('b-cop', 'HQ Copilot', { state: 'working' }),
+      makeTestBot('b-del', 'Rogue Delivery', { state: 'working', needsYouCount: 2 }),
+      makeTestBot('b-lead', 'Alpha Leader', { role: 'leader', state: 'working' }),
+      makeTestBot('b-mem', 'Alpha Dev', { role: 'delivery', needsYouCount: 1 })
+    ]
+    const legacyV020: TeamSquadConfig[] = [
+      {
+        id: 'squad-command',
+        name: 'Command Wing',
+        color: 'cyan',
+        colorHex: '#00f0ff',
+        blueprintId: 'gundam-command',
+        botIds: ['b-cop', 'b-del'] // non-copilot leaked into Command Wing in v0.2.0
+      },
+      {
+        id: 'sq-custom-1',
+        name: 'Vanguard',
+        color: 'magenta',
+        colorHex: '#ff2a85',
+        blueprintId: 'eva-unit-01',
+        botIds: ['b-mem']
+      }
+    ]
+
+    const migrated = svc.deriveInitialSquads(bots, [], legacyV020, 'hybrid')
+    const cmd = migrated.find((s) => s.id === 'squad-command')!
+    assert.deepEqual(cmd.botIds, ['b-cop'], 'non-copilot must be evacuated from Command Wing on v0.2.0 migration')
+    const vanguard = migrated.find((s) => s.id === 'sq-custom-1')!
+    assert.equal(vanguard.category, 'custom')
+    assert.deepEqual(vanguard.manualBotIds, ['b-mem'])
+    const ops = migrated.find((s) => s.id === 'squad-operations')!
+    assert.ok(ops.botIds.includes('b-del'))
+
+    // Reject non-copilot assignment into Command Wing
+    const badAssign = svc.applySquadMutation(migrated, { action: 'assignBot', squadId: 'squad-command', botId: 'b-del' }, 'hybrid', { bots })
+    assert.equal(badAssign.ok, false)
+
+    // Manual assignment survives rediscovery
+    const goodAssign = svc.applySquadMutation(migrated, { action: 'assignBot', squadId: 'sq-custom-1', botId: 'b-lead' }, 'hybrid', { bots })
+    assert.equal(goodAssign.ok, true)
+    const afterRediscovery = svc.deriveInitialSquads(bots, [], goodAssign.squads, 'hybrid')
+    assert.ok(afterRediscovery.find((s) => s.id === 'sq-custom-1')?.botIds.includes('b-lead'))
+
+    // enrichSquads selects leader by role rank & aggregates counts
+    const enriched = enrichSquads(afterRediscovery, bots)
+    const enrichedVan = enriched.find((s) => s.id === 'sq-custom-1')!
+    assert.equal(enrichedVan.leaderBotId, 'b-lead')
+    assert.equal(enrichedVan.memberCount, 2)
+    assert.equal(enrichedVan.workingCount, 1)
+    assert.equal(enrichedVan.needsYouCount, 1)
+  })
+
+  it('enforces < 200 KiB panel push budget with multibyte UTF-8 and serves bounded 128 KiB model chunks', async () => {
+    const baseSnap: Hq3dSnapshot = {
+      generatedAt: Date.now(),
+      controlHostId: 'local',
+      controlHostLabel: 'local',
+      themeMode: 'hybrid',
+      hosts: [{ id: 'local', label: 'local', role: 'Control', endpoint: '127.0.0.1', online: true, isControlPlane: true, activeWorkers: 0, totalWorkspaces: 0, specs: '8c', metrics: null }],
+      bots: [],
+      squads: [],
+      workers: [],
+      needsYou: [],
+      opsFeed: [],
+      rex: null,
+      rsiEval: null,
+      knowledgeOrbit: { wiki: { available: false, hubId: '', spaceCount: 0, pageCount: 0 }, memory: { botCount: 0, totalLines: 0, overBudgetBots: 0, noteFilesCount: 0 }, skills: { installedCount: 0, globalCount: 0, perBotCount: 0 }, mcp: { globalCount: 0, perBotCount: 0, connectedCount: 0 } },
+      blueprints: SCULTA_BLUEPRINTS,
+      studioPresets: SCULTA_STUDIO_PRESETS,
+      customModels: [],
+      config: { wallUrl: null, llmWikiHubId: '', pollIntervalSec: 5, rexMode: 'auto' },
+      summary: { totalBots: 0, workingBots: 0, onlineHosts: 1, totalHosts: 1, activeWorkers: 0, needsYouCount: 0, defcon: 5 }
+    }
+
+    // Multibyte UTF-8 payload just over 200 KiB must fall back to RefreshNotice
+    const bigText = '\u4e2d'.repeat(70_000) // ~210 KiB UTF-8
+    const oversizedSnap: Hq3dSnapshot = {
+      ...baseSnap,
+      needsYou: [{ id: 'ny1', kind: 'item', number: 1, bot: 'b1', host: 'local', title: bigText, question: null, replyCount: 0, chatId: null, chatTitle: null, workspaceId: null, workspacePath: null, terminalId: null, updatedAt: null }]
+    }
+    const pushed = buildPanelPushSnapshot(oversizedSnap)
+    assert.equal(pushed.refreshRequired, true)
+    assert.equal(fitsPanelBudget(pushed), true)
+
+    // Verify 128 KiB chunked model delivery RPC
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-chunk-'))
+    const runtime = new CyberHq3dRuntime(null, {
+      kernel: new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null }),
+      rexBin: null,
+      cli: async () => ({})
+    })
+    try {
+      const glbRes = (await runtime.handleRpc('hq3d.getModelGlb', { blueprintId: 'squad-beacon', colorHex: '#00f0ff' })) as { ok: boolean; sha256: string; glbBase64: string }
+      assert.equal(glbRes.ok, true)
+      const chunk1 = (await runtime.handleRpc('hq3d.getModelChunk', { sha256: glbRes.sha256, offset: 0, length: 16384 })) as { ok: boolean; dataBase64: string; totalBytes: number; eof: boolean }
+      assert.equal(chunk1.ok, true)
+      assert.equal(chunk1.eof, false)
+      const chunk2 = (await runtime.handleRpc('hq3d.getModelChunk', { sha256: glbRes.sha256, offset: 16384, length: 128 * 1024 })) as { ok: boolean; dataBase64: string; eof: boolean }
+      assert.equal(chunk2.ok, true)
+      assert.equal(chunk2.eof, true)
+      const reassembled = Buffer.concat([Buffer.from(chunk1.dataBase64, 'base64'), Buffer.from(chunk2.dataBase64, 'base64')])
+      assert.equal(reassembled.toString('base64'), glbRes.glbBase64)
+    } finally {
+      await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
     }
   })
 })

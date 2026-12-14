@@ -162,6 +162,211 @@ function meterBarHtml(label, pct, detail = '') {
   `
 }
 
+export function isSquadBlocked(sq, snap) {
+  if (!sq || !snap) return false
+  const ids = new Set(sq.botIds || [])
+  const names = new Set((snap.bots || []).filter((b) => ids.has(b.id)).map((b) => b.name))
+  const workers = (snap.workers || []).filter((w) => w.bot && names.has(w.bot))
+  const workerIds = new Set(workers.map((w) => w.id))
+  if (workers.some((w) => w.state === 'permission' || w.rexOscState === 'blocked')) return true
+  return (snap.hosts || []).some((h) =>
+    (h.rex?.blocks || []).some(
+      (blk) =>
+        blk.oscState === 'blocked' &&
+        (names.has(blk.matchedBotName) || workerIds.has(blk.matchedWorkerId))
+    )
+  )
+}
+
+export function renderSquadDockCard(sq, members, hosts, options = {}) {
+  const {
+    expanded = true,
+    folded = false,
+    surface = 'fleet',
+    blocked = false,
+    inlineMode = null,
+    draft = '',
+    receipts = [],
+    allBots = [],
+    pending = false,
+    selected = false
+  } = options
+
+  const color = /^#[0-9a-f]{6}$/i.test(sq.colorHex || '') ? sq.colorHex : '#00e5ff'
+  const working = sq.workingCount ?? members.filter((b) => b.state === 'working').length
+  const need = sq.needsYouCount ?? members.reduce((sum, b) => sum + (b.needsYouCount || 0), 0)
+  const leader = members.find((b) => b.id === sq.leaderBotId) || members[0]
+
+  const hostIds = new Set(
+    members
+      .flatMap((b) => (b.targetHosts?.length ? b.targetHosts : [b.primaryHost]))
+      .filter(Boolean)
+  )
+  const hostLabels = (hosts || []).filter((h) => hostIds.has(h.id))
+
+  const sorted = [...members].sort((a, b) => Number(b.id === leader?.id) - Number(a.id === leader?.id))
+  const bodyId = `dock-${surface}-${encodeURIComponent(sq.id)}`
+  const crest = Array.from(String(sq.name || 'S').trim())[0] || 'S'
+
+  const assignableBots = (allBots || []).filter(
+    (b) => !(sq.botIds || []).includes(b.id) && (sq.id !== 'squad-command' || b.role === 'copilot')
+  )
+
+  let inlineHtml = ''
+  if (inlineMode === 'broadcast') {
+    inlineHtml = `
+      <div class="card" style="padding:8px;gap:6px">
+        <div class="row" style="justify-content:space-between">
+          <span class="badge">Recipients: ${members.length}</span>
+          <button type="button" class="btn sm" data-squad-action="close-inline">Close</button>
+        </div>
+        <textarea
+          class="textarea"
+          style="min-height:66px"
+          data-squad-draft="${esc(sq.id)}"
+          data-dirty-key="dock-bcast-${esc(surface)}-${esc(sq.id)}"
+          placeholder="Mission instruction for ${esc(sq.name)} (${members.length} units)..."
+        >${esc(draft)}</textarea>
+        <div class="row">
+          <button type="button" class="btn ok sm" data-squad-action="send-broadcast" ${pending || !members.length ? 'disabled' : ''}>
+            ${pending ? 'Sending...' : 'Send Broadcast'}
+          </button>
+        </div>
+        ${receipts.length > 0 ? `
+          <div style="display:flex;flex-direction:column;gap:3px">
+            ${receipts.map((r) => `
+              <div class="feed-row">
+                <span class="badge ${r.ok ? 'ok' : 'crit'}">${r.ok ? 'SENT' : 'FAIL'}</span>
+                <span style="flex:1">${esc(r.bot)}: ${esc(r.detail)}</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `
+  } else if (inlineMode === 'assign') {
+    inlineHtml = `
+      <div class="card" style="padding:8px;gap:6px">
+        <div class="row" style="justify-content:space-between">
+          <span class="badge">${sq.id === 'squad-command' ? 'Copilots Only' : 'Select Bot to Assign'}</span>
+          <button type="button" class="btn sm" data-squad-action="close-inline">Close</button>
+        </div>
+        <div class="row">
+          <select class="select" data-squad-assign-select="${esc(sq.id)}" style="flex:1">
+            <option value="">Choose Bot...</option>
+            ${assignableBots.map((b) => `<option value="${esc(b.id)}">${esc(b.name)} (${esc(b.squadName || 'Unassigned')})</option>`).join('')}
+          </select>
+          <button type="button" class="btn ok sm" data-squad-action="confirm-assign" ${pending || !assignableBots.length ? 'disabled' : ''}>Assign</button>
+        </div>
+        ${assignableBots.length === 0 ? '<span class="badge">No eligible Bots outside this Squad</span>' : ''}
+      </div>
+    `
+  }
+
+  return `
+    <article
+      class="squad-dock-card${selected ? ' is-selected' : ''}"
+      data-squad="${esc(sq.id)}"
+      data-surface="${esc(surface)}"
+      style="--squad:${color}"
+    >
+      <button
+        type="button"
+        class="squad-dock-header"
+        data-squad-action="disclose"
+        aria-expanded="${expanded}"
+        aria-controls="${esc(bodyId)}"
+      >
+        <span class="squad-crest" aria-hidden="true">${esc(crest.toUpperCase())}</span>
+        <strong class="squad-name">${esc(sq.name)}</strong>
+        <span class="squad-count">${working}/${members.length}</span>
+        ${need ? `<span class="badge warn">!${need}</span>` : ''}
+        ${blocked ? '<span class="badge crit">BLOCK</span>' : ''}
+        <span aria-hidden="true">${expanded ? '&#8722;' : '+'}</span>
+      </button>
+
+      <div class="squad-dock-content" id="${esc(bodyId)}" ${expanded ? '' : 'hidden'}>
+        <div class="squad-commander">
+          <span>Commander</span>
+          <strong>${esc(leader?.name || 'Unassigned')}</strong>
+        </div>
+
+        ${hostLabels.length > 0 ? `
+          <div class="squad-hosts">
+            ${hostLabels.map((h) => `
+              <button
+                type="button"
+                class="squad-host-chip"
+                data-squad-action="host"
+                data-host-id="${esc(h.id)}"
+              >${esc(h.label)}</button>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        <div class="squad-members">
+          ${sorted.map((b) => `
+            <button
+              type="button"
+              class="squad-member"
+              data-squad-action="inspect"
+              data-bot-id="${esc(b.id)}"
+              data-state="${esc(b.state)}"
+              data-alert="${b.needsYouCount > 0}"
+              data-leader="${b.id === leader?.id}"
+              title="${esc(b.activeSessionTitle ? `${b.name}: ${b.activeSessionTitle}` : b.name)}"
+              aria-label="${esc(`${b.name}, ${b.state}, ${b.needsYouCount || 0} pending`)}"
+            >
+              <span class="member-signal"></span>
+              <span class="member-name">${esc(b.name)}</span>
+              ${b.id === leader?.id ? '<span class="leader-mark">&#9733;</span>' : ''}
+            </button>
+          `).join('') || '<span class="badge">No members assigned</span>'}
+        </div>
+
+        <div class="squad-actions">
+          <button type="button" class="btn" data-squad-action="focus" ${members.length ? '' : 'disabled'}>Focus 3D</button>
+          <button type="button" class="btn" data-squad-action="fold" ${members.length ? '' : 'disabled'}>${folded ? 'Expand 3D' : 'Fold 3D'}</button>
+          <button type="button" class="btn" data-squad-action="broadcast" ${members.length ? '' : 'disabled'}>Broadcast to Squad</button>
+          <button type="button" class="btn" data-squad-action="assign">+ Assign Bot</button>
+        </div>
+
+        <div class="squad-inline-editor">${inlineHtml}</div>
+      </div>
+    </article>
+  `
+}
+
+export function bindSquadDock(root, handlers) {
+  if (!root) return () => {}
+  const onClick = (event) => {
+    const button = event.target.closest('[data-squad-action]')
+    if (!button || !root.contains(button)) return
+    const card = button.closest('[data-squad]')
+    const id = card?.dataset.squad
+    if (!id || button.disabled) return
+    const surface = card?.dataset.surface || 'fleet'
+    const handler = handlers[button.dataset.squadAction]
+    if (handler) {
+      handler({ id, surface, button, card, event })
+    }
+  }
+  const onInput = (event) => {
+    const textarea = event.target.closest('[data-squad-draft]')
+    if (!textarea || !root.contains(textarea)) return
+    const id = textarea.dataset.squadDraft
+    if (id && handlers.draft) {
+      handlers.draft({ id, value: textarea.value, el: textarea })
+    }
+  }
+  root.addEventListener('click', onClick)
+  root.addEventListener('input', onInput)
+  return () => {
+    root.removeEventListener('click', onClick)
+    root.removeEventListener('input', onInput)
+  }
+}
+
 export class CommandDrawer {
   constructor(bodyEl, tabsEl, apiRequest, toastFn, onRefresh, callbacks = {}) {
     this.bodyEl = bodyEl
@@ -172,6 +377,11 @@ export class CommandDrawer {
     this.onOpenView = callbacks.onOpenView || (() => {})
     this.onOpenIntent = callbacks.onOpenIntent || (() => {})
     this.onInspectEntity = callbacks.onInspectEntity || ((pick) => this.selectEntity(pick))
+    this.onFocusSquad = callbacks.onFocusSquad || (() => {})
+    this.onFoldSquad = callbacks.onFoldSquad || (() => {})
+    this.onFoldIdle = callbacks.onFoldIdle || (() => {})
+    this.onExpandAll = callbacks.onExpandAll || (() => {})
+    this.isSquadCollapsed = callbacks.isSquadCollapsed || (() => false)
 
     this.activeView = 'theater'
     this.activeTab = 'inspect'
@@ -214,6 +424,12 @@ export class CommandDrawer {
     this.armedRexDecisions = new Set()
     this.renamingSquadId = ''
     this.dirtyFields = new Set()
+    this.expandedDockCards = new Set()
+    this.collapsedDockCards = new Set()
+    this.broadcastDrafts = new Map()
+    this.broadcastReceipts = new Map()
+    this.inlineEditors = new Map()
+    this.pendingSquadActions = new Set()
 
     this.fleetContainer = null
     this.rexContainer = null
@@ -236,12 +452,142 @@ export class CommandDrawer {
       })
     }
     trackDirty(this.bodyEl)
+    this._unbindBodyDock = this.bindDockRoot(this.bodyEl)
+  }
+
+  bindDockRoot(root) {
+    return bindSquadDock(root, {
+      disclose: ({ id, surface }) => {
+        const key = `${surface}:${id}`
+        const currentlyExpanded = this.isDockCardExpanded(surface, id)
+        if (currentlyExpanded) {
+          this.expandedDockCards.delete(key)
+          this.collapsedDockCards.add(key)
+        } else {
+          this.collapsedDockCards.delete(key)
+          this.expandedDockCards.add(key)
+        }
+        this.renderActiveSurface()
+      },
+      focus: ({ id }) => {
+        this.onFocusSquad(id)
+      },
+      fold: ({ id }) => {
+        this.onFoldSquad(id)
+        this.renderActiveSurface()
+      },
+      host: ({ button }) => {
+        const hostId = button.dataset.hostId
+        const h = (this.snap?.hosts || []).find((x) => x.id === hostId)
+        if (h) this.onInspectEntity({ kind: 'host', id: h.id, label: h.label })
+      },
+      inspect: ({ button }) => {
+        const botId = button.dataset.botId
+        const b = (this.snap?.bots || []).find((x) => x.id === botId)
+        if (b) this.onInspectEntity({ kind: 'bot', id: b.id, botName: b.name, squadId: b.squadId })
+      },
+      broadcast: ({ id, surface }) => {
+        const edKey = `${surface}:${id}`
+        const next = this.inlineEditors.get(edKey) === 'broadcast' ? null : 'broadcast'
+        this.inlineEditors.set(edKey, next)
+        this.renderActiveSurface()
+      },
+      assign: ({ id, surface }) => {
+        const edKey = `${surface}:${id}`
+        const next = this.inlineEditors.get(edKey) === 'assign' ? null : 'assign'
+        this.inlineEditors.set(edKey, next)
+        this.renderActiveSurface()
+      },
+      'close-inline': ({ id, surface }) => {
+        this.inlineEditors.delete(`${surface}:${id}`)
+        this.renderActiveSurface()
+      },
+      draft: ({ id, value }) => {
+        this.broadcastDrafts.set(id, value)
+      },
+      'send-broadcast': ({ id, surface }) => this.safeRun(async () => {
+        const body = String(this.broadcastDrafts.get(id) || '').trim()
+        if (!body) {
+          this.toast('Enter a non-empty Squad broadcast message')
+          return
+        }
+        this.pendingSquadActions.add(id)
+        this.renderActiveSurface()
+        try {
+          const res = await this.apiRequest('hq3d.sendBotMessage', {
+            targetKind: 'squad',
+            targetId: id,
+            type: 'handoff',
+            subject: 'Squad Mission',
+            body
+          })
+          const receipts = Array.isArray(res?.receipts) ? res.receipts : []
+          this.broadcastReceipts.set(id, receipts)
+          if (res?.ok) {
+            this.broadcastDrafts.delete(id)
+            this.dirtyFields.delete(`dock-bcast-${surface}-${id}`)
+            this.toast('Squad broadcast sent')
+          } else {
+            this.toast('Partial or failed Squad broadcast — draft preserved')
+          }
+        } finally {
+          this.pendingSquadActions.delete(id)
+          this.renderActiveSurface()
+        }
+      }),
+      'confirm-assign': ({ id, surface, card }) => this.safeRun(async () => {
+        const selEl = card.querySelector(`[data-squad-assign-select="${cssEsc(id)}"]`)
+        const botId = selEl?.value || ''
+        if (!botId) {
+          this.toast('Select a Bot to assign')
+          return
+        }
+        this.pendingSquadActions.add(id)
+        this.renderActiveSurface()
+        try {
+          const res = await this.apiRequest('hq3d.manageSquad', {
+            action: 'assignBot',
+            squadId: id,
+            botId
+          })
+          if (res?.ok) {
+            this.inlineEditors.delete(`${surface}:${id}`)
+            this.toast(res.detail || 'Assigned Bot')
+            this.onRefresh()
+          } else {
+            this.toast(res?.detail || 'Assignment rejected')
+          }
+        } finally {
+          this.pendingSquadActions.delete(id)
+          this.renderActiveSurface()
+        }
+      })
+    })
+  }
+
+  isDockCardExpanded(surface, squadId) {
+    const key = `${surface}:${squadId}`
+    if (this.expandedDockCards.has(key)) return true
+    if (this.collapsedDockCards.has(key)) return false
+    if (surface === 'fleet' || surface === 'inspector') return true
+    if (surface === 'manage') {
+      const sq = (this.snap?.squads || []).find((s) => s.id === squadId)
+      const isSelected =
+        (this.selection?.kind === 'squad' && this.selection.id === squadId) ||
+        (this.selection?.kind === 'bot' && this.selection.squadId === squadId)
+      const hasAttention = Boolean(sq && ((sq.needsYouCount || 0) > 0 || isSquadBlocked(sq, this.snap)))
+      return Boolean(isSelected || hasAttention)
+    }
+    return false
   }
 
   bindViewContainers({ fleetEl, rexEl, studioEl }) {
     this.fleetContainer = fleetEl
     this.rexContainer = rexEl
     this.studioContainer = studioEl
+    if (fleetEl && !this._unbindFleetDock) {
+      this._unbindFleetDock = this.bindDockRoot(fleetEl)
+    }
     for (const el of [fleetEl, rexEl]) {
       el?.addEventListener('input', (e) => {
         const target = e.target
@@ -345,7 +691,7 @@ export class CommandDrawer {
         (this.bodyEl?.contains(ae) || this.fleetContainer?.contains(ae) || this.rexContainer?.contains(ae)) &&
         (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')
     )
-    if (isEditing || this.dirtyFields.size > 0 || Boolean(this.renamingSquadId)) {
+    if (isEditing || this.dirtyFields.size > 0 || Boolean(this.renamingSquadId) || [...this.inlineEditors.values()].some(Boolean)) {
       return
     }
     if (this.activeView === 'theater') this.render()
@@ -831,40 +1177,32 @@ export class CommandDrawer {
       const sq = this.snap.squads.find((s) => s.id === sel.id) || this.snap.squads[0]
       if (sq) {
         const sqBots = this.snap.bots.filter((b) => sq.botIds.includes(b.id))
+        const hosts = this.snap.hosts || []
+        const cardHtml = renderSquadDockCard(sq, sqBots, hosts, {
+          surface: 'inspector',
+          expanded: this.isDockCardExpanded('inspector', sq.id),
+          folded: this.isSquadCollapsed(sq.id),
+          blocked: isSquadBlocked(sq, this.snap),
+          inlineMode: this.inlineEditors.get(`inspector:${sq.id}`) || null,
+          draft: this.broadcastDrafts.get(sq.id) || '',
+          receipts: this.broadcastReceipts.get(sq.id) || [],
+          allBots: this.snap.bots || [],
+          pending: this.pendingSquadActions.has(sq.id),
+          selected: true
+        })
         targetEl.innerHTML = `
+          ${cardHtml}
           <div class="card">
-            <div class="card-title">
-              <span style="color:${esc(sq.colorHex)}">SQUADRON · ${esc(sq.name)}</span>
-              <span class="badge">${sqBots.length} Units</span>
-            </div>
             <div class="row">
               <button class="btn ok" id="btn-sq-manage">Manage in Squads</button>
               <button class="btn" id="btn-sq-studio">Open in Sculta Studio</button>
             </div>
-            ${sqBots.map((b) => `
-              <div class="feed-row">
-                <span style="cursor:pointer" data-pick-bot="${esc(b.id)}">${esc(b.name)} · ${esc(b.state)}</span>
-                <button class="btn sm ok" data-open-bot="${esc(b.name)}">Open</button>
-              </div>
-            `).join('') || '<span class="badge">No Bots assigned</span>'}
           </div>
         `
         targetEl.querySelector('#btn-sq-manage')?.addEventListener('click', () => this.setTab('bots'))
         targetEl.querySelector('#btn-sq-studio')?.addEventListener('click', () =>
           this.openInForge({ kind: 'squad', id: sq.id, blueprintId: sq.blueprintId, customModelKey: sq.customModelKey, colorHex: sq.colorHex })
         )
-        for (const el of targetEl.querySelectorAll('[data-pick-bot]')) {
-          el.addEventListener('click', () => {
-            const b = this.snap.bots.find((x) => x.id === el.dataset.pickBot)
-            if (b) this.selectEntity({ kind: 'bot', id: b.id, botName: b.name })
-          })
-        }
-        for (const el of targetEl.querySelectorAll('[data-open-bot]')) {
-          el.addEventListener('click', () => this.safeRun(async () => {
-            const res = await this.apiRequest('hq3d.openBotChat', { botName: el.dataset.openBot })
-            this.toast(res?.detail || 'Opened')
-          }))
-        }
         return
       }
     }
@@ -991,6 +1329,8 @@ export class CommandDrawer {
           <span class="badge">${s.onlineHosts}/${s.totalHosts} Hosts Online</span>
           <span class="badge">${s.activeWorkers} Active Workers</span>
           <span class="badge ${s.needsYouCount ? 'warn' : ''}">${s.needsYouCount} Need Me</span>
+          <button class="btn sm" id="btn-fleet-fold-idle">Fold Idle</button>
+          <button class="btn sm" id="btn-fleet-expand-all">Expand All</button>
           <button class="btn sm ok" id="btn-fleet-intent">+ Send Mission [K]</button>
         </div>
       </div>
@@ -1007,6 +1347,14 @@ export class CommandDrawer {
       })
     }
     container.querySelector('#btn-fleet-intent')?.addEventListener('click', () => this.onOpenIntent())
+    container.querySelector('#btn-fleet-fold-idle')?.addEventListener('click', () => {
+      this.onFoldIdle()
+      this.renderFleetView()
+    })
+    container.querySelector('#btn-fleet-expand-all')?.addEventListener('click', () => {
+      this.onExpandAll()
+      this.renderFleetView()
+    })
 
     const subEl = container.querySelector('#fleet-sub-content')
     if (sub === 'bots') return this.renderBotsTeams(subEl)
@@ -1022,6 +1370,7 @@ export class CommandDrawer {
     const workers = this.snap.workers || []
     const needsYou = this.snap.needsYou || []
     const feed = this.snap.opsFeed || []
+    const botsById = new Map(bots.map((b) => [b.id, b]))
 
     subEl.innerHTML = `
       ${needsYou.length > 0 ? `
@@ -1036,6 +1385,31 @@ export class CommandDrawer {
           `).join('')}
         </div>
       ` : ''}
+
+      <div class="card" style="margin-bottom:10px">
+        <div class="card-title">
+          <span>SQUAD DOCK (${squads.length} Squads · ${bots.length} Units)</span>
+          <button class="btn sm" id="btn-goto-manage-sq">Manage Squads</button>
+        </div>
+        <div class="squad-dock">
+          ${squads.map((sq) => {
+            const sqBots = (sq.botIds || []).map((id) => botsById.get(id)).filter(Boolean)
+            if (sqBots.length === 0 && sq.category !== 'custom') return ''
+            return renderSquadDockCard(sq, sqBots, hosts, {
+              surface: 'fleet',
+              expanded: this.isDockCardExpanded('fleet', sq.id),
+              folded: this.isSquadCollapsed(sq.id),
+              blocked: isSquadBlocked(sq, this.snap),
+              inlineMode: this.inlineEditors.get(`fleet:${sq.id}`) || null,
+              draft: this.broadcastDrafts.get(sq.id) || '',
+              receipts: this.broadcastReceipts.get(sq.id) || [],
+              allBots: bots,
+              pending: this.pendingSquadActions.has(sq.id),
+              selected: this.selection?.kind === 'squad' && this.selection.id === sq.id
+            })
+          }).join('')}
+        </div>
+      </div>
 
       <div class="card" style="margin-bottom:10px">
         <div class="card-title"><span>HOST CARRIERS TELEMETRY (${hosts.length})</span></div>
@@ -1063,45 +1437,6 @@ export class CommandDrawer {
             `
           }).join('')}
         </div>
-      </div>
-
-      <div class="card" style="margin-bottom:10px">
-        <div class="card-title">
-          <span>SQUADS &amp; BOTS MATRIX (${bots.length})</span>
-          <button class="btn sm" id="btn-goto-manage-sq">Manage Squads</button>
-        </div>
-        ${squads.map((sq) => {
-          const sqBots = bots.filter((b) => b.squadId === sq.id)
-          if (sqBots.length === 0) return ''
-          return `
-            <div style="margin-bottom:10px">
-              <div class="row" style="margin-bottom:6px">
-                <strong style="color:${esc(sq.colorHex)};font-family:var(--mono)">${esc(sq.name)}</strong>
-                <span class="badge">${sqBots.length} units</span>
-              </div>
-              <div class="grid-3">
-                ${sqBots.map((b) => `
-                  <div class="bot-card" style="border-left-color:${esc(sq.colorHex)}">
-                    <div class="row" style="justify-content:space-between">
-                      <strong>${esc(b.name)}</strong>
-                      <span class="badge ${b.state === 'working' ? 'ok' : b.needsYouCount > 0 ? 'warn' : ''}">${esc(b.state.toUpperCase())}</span>
-                    </div>
-                    <div class="bot-task-summary">${esc(b.activeSessionTitle || b.needsYouSummary || `${b.role} · standing by`)}</div>
-                    ${typeof b.progressPct === 'number' ? meterBarHtml('Progress', b.progressPct) : ''}
-                    <div class="row">
-                      <span class="badge">${esc(b.agent)}</span>
-                      <span class="badge">${esc(b.blueprintId)}</span>
-                    </div>
-                    <div class="row">
-                      <button class="btn sm ok" data-f-open-bot="${esc(b.name)}">Open in Orca</button>
-                      <button class="btn sm" data-f-inspect-bot="${esc(b.id)}">Inspect</button>
-                    </div>
-                  </div>
-                `).join('')}
-              </div>
-            </div>
-          `
-        }).join('')}
       </div>
 
       <div class="grid-2">
@@ -1702,9 +2037,41 @@ export class CommandDrawer {
   renderBotsTeams(targetEl) {
     const squads = this.snap.squads || []
     const bots = this.snap.bots || []
+    const hosts = this.snap.hosts || []
+    const botsById = new Map(bots.map((b) => [b.id, b]))
     const bps = this.snap.blueprints.filter((b) => b.category === 'mecha' || b.category === 'worker')
 
     targetEl.innerHTML = `
+      <div class="card" style="margin-bottom:10px">
+        <div class="card-title">
+          <span>SQUADS COMMAND DOCK (${squads.length})</span>
+          <div class="row">
+            <button class="btn sm" id="btn-sq-fold-idle">Fold Idle</button>
+            <button class="btn sm" id="btn-sq-expand-all">Expand All</button>
+          </div>
+        </div>
+        <div class="squad-dock">
+          ${squads.map((sq) => {
+            const sqBots = (sq.botIds || []).map((id) => botsById.get(id)).filter(Boolean)
+            const isSel =
+              (this.selection?.kind === 'squad' && this.selection.id === sq.id) ||
+              (this.selection?.kind === 'bot' && this.selection.squadId === sq.id)
+            return renderSquadDockCard(sq, sqBots, hosts, {
+              surface: 'manage',
+              expanded: this.isDockCardExpanded('manage', sq.id),
+              folded: this.isSquadCollapsed(sq.id),
+              blocked: isSquadBlocked(sq, this.snap),
+              inlineMode: this.inlineEditors.get(`manage:${sq.id}`) || null,
+              draft: this.broadcastDrafts.get(sq.id) || '',
+              receipts: this.broadcastReceipts.get(sq.id) || [],
+              allBots: bots,
+              pending: this.pendingSquadActions.has(sq.id),
+              selected: isSel
+            })
+          }).join('')}
+        </div>
+      </div>
+
       <div class="card" style="margin-bottom:10px">
         <div class="card-title"><span>CREATE SQUADRON</span></div>
         <div class="row">
@@ -1723,7 +2090,9 @@ export class CommandDrawer {
         <button class="btn ok" id="btn-propose-bot">+ Propose Bot (Offer)</button>
       </div>
 
-      ${squads.map((sq) => `
+      ${squads.map((sq) => {
+        const assignable = bots.filter((b) => !sq.botIds.includes(b.id) && (sq.id !== 'squad-command' || b.role === 'copilot'))
+        return `
         <div class="card" style="margin-bottom:10px" data-sq="${esc(sq.id)}">
           <div class="card-title">
             <span style="color:${esc(sq.colorHex)}">${esc(sq.name)} (${sq.botIds.length})</span>
@@ -1752,7 +2121,7 @@ export class CommandDrawer {
             </select>
             <select class="select" data-sq-addbot="${esc(sq.id)}" style="width:140px">
               <option value="">+ Assign Bot...</option>
-              ${bots.filter((b) => !sq.botIds.includes(b.id)).map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('')}
+              ${assignable.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('')}
             </select>
           </div>
           <div class="row">
@@ -1764,14 +2133,23 @@ export class CommandDrawer {
               const b = bots.find((x) => x.id === bid)
               if (!b) return ''
               return `<div class="feed-row">
-                <span style="cursor:pointer" data-pick-bot="${esc(b.id)}">${esc(b.name)} · ${esc(b.state)}</span>
+                <span style="cursor:pointer" data-pick-bot="${esc(b.id)}">${esc(b.name)}${b.id === sq.leaderBotId ? ' ★' : ''} · ${esc(b.state)}</span>
                 <button class="btn sm" data-sq-eject="${esc(sq.id)}" data-bot="${esc(b.id)}">Eject</button>
               </div>`
             }).join('') || '<span class="badge">Empty squadron</span>'}
           </div>
         </div>
-      `).join('')}
+      `}).join('')}
     `
+
+    targetEl.querySelector('#btn-sq-fold-idle')?.addEventListener('click', () => {
+      this.onFoldIdle()
+      this.renderActiveSurface()
+    })
+    targetEl.querySelector('#btn-sq-expand-all')?.addEventListener('click', () => {
+      this.onExpandAll()
+      this.renderActiveSurface()
+    })
 
     targetEl.querySelector('#btn-create-squad')?.addEventListener('click', () => this.safeRun(async () => {
       const name = targetEl.querySelector('#new-squad-name').value

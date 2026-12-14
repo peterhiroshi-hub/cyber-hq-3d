@@ -1,5 +1,5 @@
 import { Scene3D } from './scene3d.mjs'
-import { CommandDrawer, esc } from './drawer.mjs'
+import { CommandDrawer, esc, renderSquadDockCard, bindSquadDock, isSquadBlocked } from './drawer.mjs'
 
 const orca = window.orca
 const urlParams = new URLSearchParams(window.location.search || '')
@@ -19,6 +19,7 @@ if (urlParams.has('token')) {
 const ROUTE_MAP = {
   'hq3d.refresh': '/api/refresh',
   'hq3d.getModelBundle': '/api/models-bundle',
+  'hq3d.getModelChunk': '/api/models-chunk',
   'hq3d.getBlueprintSource': '/api/sculta/source',
   'hq3d.compileSculta': '/api/sculta/compile',
   'hq3d.exportSculta': '/api/sculta/export',
@@ -136,6 +137,12 @@ let themeLock = null // { seq, mode, until }
 let snapshotPullInFlight = false
 let lastPulledGeneratedAt = 0
 const armedHudRex = new Set()
+const hudExpandedSquads = new Set()
+const hudInlineEditors = new Map()
+const hudBroadcastDrafts = new Map()
+const hudBroadcastReceipts = new Map()
+const hudPendingSquads = new Set()
+let hudDockBound = false
 
 const canvas = document.getElementById('scene-canvas')
 const labelsEl = document.getElementById('scene-labels')
@@ -158,32 +165,80 @@ function setActiveView(view) {
   }
   document.getElementById('btn-toggle-drawer').style.display = view === 'theater' ? '' : 'none'
   drawer.setActiveView(view)
+  scene.setActive(view === 'theater')
   if (view === 'theater') {
-    setTimeout(() => scene.handleResize(), 60)
+    setTimeout(() => {
+      scene.handleResize()
+      updateSquadRailTop()
+    }, 60)
   }
+}
+
+function updateSquadRailTop() {
+  const rail = document.getElementById('squad-rail')
+  const hud = document.getElementById('live-ops-hud')
+  const stage = canvas?.parentElement
+  if (!rail || !hud || !stage) return
+  const sRect = stage.getBoundingClientRect()
+  const hRect = hud.getBoundingClientRect()
+  const topPx = Math.max(44, Math.round(hRect.bottom - sRect.top + 6))
+  rail.style.setProperty('--rail-top', `${topPx}px`)
+}
+
+function setLiveOpsCollapsed(collapsed) {
+  const hud = document.getElementById('live-ops-hud')
+  const toggle = document.getElementById('live-ops-toggle')
+  const caret = document.getElementById('live-ops-caret')
+  if (!hud) return
+  hud.classList.toggle('collapsed', collapsed)
+  if (toggle) toggle.setAttribute('aria-expanded', String(!collapsed))
+  if (caret) caret.textContent = collapsed ? '+' : '−'
+  updateSquadRailTop()
 }
 
 function setDrawerCollapsed(collapsed) {
   drawerEl.classList.toggle('collapsed', collapsed)
   document.getElementById('btn-toggle-drawer').classList.toggle('active', !collapsed)
   if (!collapsed && window.innerWidth <= 780) {
-    const hud = document.getElementById('live-ops-hud')
-    if (hud && !hud.classList.contains('collapsed')) {
-      hud.classList.add('collapsed')
-      const caret = document.getElementById('live-ops-caret')
-      if (caret) caret.textContent = '+'
-    }
+    setLiveOpsCollapsed(true)
   }
-  setTimeout(() => scene.handleResize(), 180)
+  setTimeout(() => {
+    scene.handleResize()
+    updateSquadRailTop()
+  }, 180)
 }
 
 // In narrow Orca sidebars (<= 780px), start with Inspector & Live Ops HUD collapsed so 3D Theater breathes
 if (window.innerWidth <= 780) {
   setDrawerCollapsed(true)
-  const hud = document.getElementById('live-ops-hud')
-  if (hud) hud.classList.add('collapsed')
-  const caret = document.getElementById('live-ops-caret')
-  if (caret) caret.textContent = '+'
+  setLiveOpsCollapsed(true)
+}
+
+function renderSquadRail(unresolvedHeaders = []) {
+  const rail = document.getElementById('squad-rail')
+  if (!rail) return
+  if (!Array.isArray(unresolvedHeaders) || unresolvedHeaders.length === 0) {
+    rail.hidden = true
+    rail.innerHTML = ''
+    return
+  }
+  updateSquadRailTop()
+  rail.hidden = false
+  rail.innerHTML = unresolvedHeaders.map((u) => {
+    const color = /^#[0-9a-f]{6}$/i.test(u.colorHex || '') ? u.colorHex : '#00e5ff'
+    return `
+      <button type="button" data-rail-squad="${esc(u.squadId)}" style="--squad:${color}">
+        <span class="squad-name">${esc(u.squadName)}</span>
+        <span class="squad-count">${u.workingCount}/${u.totalCount}</span>
+        ${u.needsYouCount ? `<span class="badge warn">!${u.needsYouCount}</span>` : ''}
+      </button>
+    `
+  }).join('')
+}
+
+function syncSquadControls() {
+  if (latestSnap) renderLiveOpsHud(latestSnap)
+  drawer.renderActiveSurface()
 }
 
 const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, () => refreshNow(), {
@@ -197,7 +252,27 @@ const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, 
       setDrawerCollapsed(false)
     }
     drawer.selectEntity(pick)
-  }
+  },
+  onFocusSquad: (id) => {
+    setActiveView('theater')
+    requestAnimationFrame(() => {
+      scene.handleResize()
+      scene.focusSquad(id)
+    })
+  },
+  onFoldSquad: (id) => {
+    scene.toggleSquad(id)
+    syncSquadControls()
+  },
+  onFoldIdle: () => {
+    scene.foldIdleSquads()
+    syncSquadControls()
+  },
+  onExpandAll: () => {
+    scene.expandAllSquads()
+    syncSquadControls()
+  },
+  isSquadCollapsed: (id) => scene.collapsedSquads.has(id)
 })
 drawer.bindViewContainers({
   fleetEl: fleetViewBody,
@@ -227,6 +302,12 @@ const scene = new Scene3D(canvas, labelsEl, apiRequest, {
   },
   onWebGlRestored: () => {
     document.getElementById('webgl-fallback').classList.remove('visible')
+  },
+  onUnresolvedSquadHeaders: (list) => {
+    renderSquadRail(list)
+  },
+  onSquadFoldChange: () => {
+    syncSquadControls()
   }
 })
 
@@ -306,40 +387,150 @@ function applySnapshot(rawSnap) {
   syncIntentModalTargets(snap)
 }
 
-function renderLiveOpsHud(snap) {
+function ensureHudDockBound(body) {
+  if (hudDockBound || !body) return
+  hudDockBound = true
+  bindSquadDock(body, {
+    disclose: ({ id }) => {
+      if (hudExpandedSquads.has(id)) hudExpandedSquads.delete(id)
+      else hudExpandedSquads.add(id)
+      if (latestSnap) renderLiveOpsHud(latestSnap, true)
+    },
+    focus: ({ id }) => {
+      setActiveView('theater')
+      requestAnimationFrame(() => {
+        scene.handleResize()
+        scene.focusSquad(id)
+      })
+    },
+    fold: ({ id }) => {
+      scene.toggleSquad(id)
+      syncSquadControls()
+    },
+    host: ({ button }) => {
+      const hostId = button.dataset.hostId
+      const h = (latestSnap?.hosts || []).find((x) => x.id === hostId)
+      if (h) {
+        if (drawerEl.classList.contains('collapsed')) setDrawerCollapsed(false)
+        drawer.selectEntity({ kind: 'host', id: h.id, label: h.label })
+      }
+    },
+    inspect: ({ button }) => {
+      const botId = button.dataset.botId
+      const b = (latestSnap?.bots || []).find((x) => x.id === botId)
+      if (b) {
+        if (drawerEl.classList.contains('collapsed')) setDrawerCollapsed(false)
+        drawer.selectEntity({ kind: 'bot', id: b.id, botName: b.name, squadId: b.squadId })
+      }
+    },
+    broadcast: ({ id }) => {
+      hudExpandedSquads.add(id)
+      hudInlineEditors.set(id, hudInlineEditors.get(id) === 'broadcast' ? null : 'broadcast')
+      if (latestSnap) renderLiveOpsHud(latestSnap, true)
+    },
+    assign: ({ id }) => {
+      hudExpandedSquads.add(id)
+      hudInlineEditors.set(id, hudInlineEditors.get(id) === 'assign' ? null : 'assign')
+      if (latestSnap) renderLiveOpsHud(latestSnap, true)
+    },
+    'close-inline': ({ id }) => {
+      hudInlineEditors.delete(id)
+      if (latestSnap) renderLiveOpsHud(latestSnap, true)
+    },
+    draft: ({ id, value }) => {
+      hudBroadcastDrafts.set(id, value)
+    },
+    'send-broadcast': ({ id }) => runUiAction(async () => {
+      const text = String(hudBroadcastDrafts.get(id) || '').trim()
+      if (!text) {
+        showToast('Enter a non-empty Squad broadcast message')
+        return
+      }
+      hudPendingSquads.add(id)
+      if (latestSnap) renderLiveOpsHud(latestSnap, true)
+      try {
+        const res = await apiRequest('hq3d.sendBotMessage', {
+          targetKind: 'squad',
+          targetId: id,
+          type: 'handoff',
+          subject: 'Squad Mission',
+          body: text
+        })
+        hudBroadcastReceipts.set(id, Array.isArray(res?.receipts) ? res.receipts : [])
+        if (res?.ok) {
+          hudBroadcastDrafts.delete(id)
+          showToast('Squad broadcast sent')
+        } else {
+          showToast('Partial or failed Squad broadcast — draft preserved')
+        }
+      } finally {
+        hudPendingSquads.delete(id)
+        if (latestSnap) renderLiveOpsHud(latestSnap, true)
+      }
+    }),
+    'confirm-assign': ({ id, card }) => runUiAction(async () => {
+      const selEl = card.querySelector(`[data-squad-assign-select="${CSS.escape(id)}"]`)
+      const botId = selEl?.value || ''
+      if (!botId) {
+        showToast('Select a Bot to assign')
+        return
+      }
+      hudPendingSquads.add(id)
+      if (latestSnap) renderLiveOpsHud(latestSnap, true)
+      try {
+        const res = await apiRequest('hq3d.manageSquad', {
+          action: 'assignBot',
+          squadId: id,
+          botId
+        })
+        if (res?.ok) {
+          hudInlineEditors.delete(id)
+          showToast(res.detail || 'Assigned Bot')
+          refreshNow()
+        } else {
+          showToast(res?.detail || 'Assignment rejected')
+        }
+      } finally {
+        hudPendingSquads.delete(id)
+        if (latestSnap) renderLiveOpsHud(latestSnap, true)
+      }
+    })
+  })
+}
+
+function renderLiveOpsHud(snap, force = false) {
   const body = document.getElementById('live-ops-body')
   if (!body || !snap) return
+  ensureHudDockBound(body)
 
-  const activeBots = (snap.bots || []).filter((b) => b.state === 'working')
+  if (!force) {
+    const ae = document.activeElement
+    const editingHud = Boolean(ae && body.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT'))
+    const hasOpenComposer = [...hudInlineEditors.values()].some(Boolean)
+    if (editingHud || hasOpenComposer) return
+  }
+
+  const bots = snap.bots || []
+  const botsById = new Map(bots.map((b) => [b.id, b]))
+  const squads = snap.squads || []
+  const hosts = snap.hosts || []
   const needsYou = snap.needsYou || []
   const blockedRex = []
-  for (const h of snap.hosts || []) {
+  for (const h of hosts) {
     for (const b of h.rex?.blocks || []) {
       if (b.oscState === 'blocked') blockedRex.push({ host: h.id, block: b })
     }
   }
-  const hosts = snap.hosts || []
 
-  const botsHtml = activeBots.length > 0
-    ? activeBots.slice(0, 4).map((b) => `
-        <div class="hud-row">
-          <div style="min-width:0;flex:1">
-            <div style="font-weight:600;color:#c7ffe8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.name)}${typeof b.progressPct === 'number' ? ` · ${b.progressPct}%` : ''}</div>
-            ${b.activeSessionTitle ? `<div style="font-size:9.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.activeSessionTitle)}</div>` : ''}
-          </div>
-          <button class="btn sm ok" data-hud-open-bot="${esc(b.name)}">Open</button>
-        </div>
-      `).join('')
-    : `<div class="hud-row"><span>All ${snap.summary?.totalBots ?? 0} Bots standing by</span><button class="btn sm" id="hud-btn-mission">+ Mission</button></div>`
-
+  const attentionSquads = squads.filter((sq) => (sq.needsYouCount || 0) > 0 || isSquadBlocked(sq, snap))
   const alertsHtml = [
-    ...needsYou.slice(0, 2).map((ny) => `
+    ...needsYou.slice(0, 3).map((ny) => `
       <div class="hud-row" style="border-left:2px solid var(--warn)">
         <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(ny.bot)}</strong>: ${esc(ny.title)}</span>
         <button class="btn warn sm" data-hud-ny="${esc(ny.bot)}" data-hud-chat="${esc(ny.chatId || '')}">Resolve</button>
       </div>
     `),
-    ...blockedRex.slice(0, 2).map(({ host, block }) => {
+    ...blockedRex.slice(0, 3).map(({ host, block }) => {
       const armed = armedHudRex.has(block.blockId)
       return `
         <div class="hud-row" style="border-left:2px solid var(--crit)">
@@ -352,6 +543,30 @@ function renderLiveOpsHud(snap) {
       `
     })
   ].join('')
+
+  const orderedSquads = [...squads].sort((a, b) => {
+    const aAttn = Number((a.needsYouCount || 0) > 0 || isSquadBlocked(a, snap))
+    const bAttn = Number((b.needsYouCount || 0) > 0 || isSquadBlocked(b, snap))
+    const aWork = a.workingCount ?? 0
+    const bWork = b.workingCount ?? 0
+    return bAttn - aAttn || bWork - aWork
+  })
+
+  const squadCardsHtml = orderedSquads.map((sq) => {
+    const members = (sq.botIds || []).map((id) => botsById.get(id)).filter(Boolean)
+    if (members.length === 0 && sq.category !== 'custom') return ''
+    return renderSquadDockCard(sq, members, hosts, {
+      surface: 'hud',
+      expanded: hudExpandedSquads.has(sq.id),
+      folded: scene.collapsedSquads.has(sq.id),
+      blocked: isSquadBlocked(sq, snap),
+      inlineMode: hudInlineEditors.get(sq.id) || null,
+      draft: hudBroadcastDrafts.get(sq.id) || '',
+      receipts: hudBroadcastReceipts.get(sq.id) || [],
+      allBots: bots,
+      pending: hudPendingSquads.has(sq.id)
+    })
+  }).join('')
 
   const hostsHtml = hosts.slice(0, 4).map((h) => {
     const m = h.metrics
@@ -370,20 +585,32 @@ function renderLiveOpsHud(snap) {
   }).join('')
 
   body.innerHTML = `
-    <div class="hud-sub-title">Active Missions (${activeBots.length})</div>
-    ${botsHtml}
-    ${alertsHtml ? `<div class="hud-sub-title">Decisions Needed</div>${alertsHtml}` : ''}
-    <div class="hud-sub-title">Hosts Pulse (${hosts.filter((h) => h.online).length}/${hosts.length})</div>
+    <div class="row">
+      <button type="button" class="btn sm" id="hud-fold-idle">Fold Idle</button>
+      <button type="button" class="btn sm" id="hud-expand-all">Expand All</button>
+      <button type="button" class="btn sm ok" id="hud-btn-mission">+ Mission</button>
+    </div>
+    ${(alertsHtml || attentionSquads.length > 0) ? `
+      <div class="hud-sub-title">NEEDS ATTENTION (${needsYou.length + blockedRex.length})</div>
+      ${alertsHtml}
+    ` : ''}
+    <div class="hud-sub-title">ACTIVE SQUADS (${orderedSquads.length})</div>
+    <div class="squad-dock" style="grid-template-columns:minmax(0,1fr);gap:6px">
+      ${squadCardsHtml || '<div class="hud-row"><span>No squads discovered</span></div>'}
+    </div>
+    <div class="hud-sub-title">HOST PULSE (${hosts.filter((h) => h.online).length}/${hosts.length})</div>
     ${hostsHtml}
   `
 
+  body.querySelector('#hud-fold-idle')?.addEventListener('click', () => {
+    scene.foldIdleSquads()
+    syncSquadControls()
+  })
+  body.querySelector('#hud-expand-all')?.addEventListener('click', () => {
+    scene.expandAllSquads()
+    syncSquadControls()
+  })
   body.querySelector('#hud-btn-mission')?.addEventListener('click', () => openIntentModal())
-  for (const el of body.querySelectorAll('[data-hud-open-bot]')) {
-    el.addEventListener('click', () => runUiAction(async () => {
-      const res = await apiRequest('hq3d.openBotChat', { botName: el.dataset.hudOpenBot })
-      showToast(res?.detail || 'Opened Bot chat')
-    }))
-  }
   for (const el of body.querySelectorAll('[data-hud-ny]')) {
     el.addEventListener('click', () => runUiAction(async () => {
       const res = await apiRequest('hq3d.openNeedsYou', { botName: el.dataset.hudNy, chatId: el.dataset.hudChat })
@@ -393,7 +620,7 @@ function renderLiveOpsHud(snap) {
   for (const el of body.querySelectorAll('[data-hud-arm]')) {
     el.addEventListener('click', () => {
       armedHudRex.add(el.dataset.hudArm)
-      renderLiveOpsHud(latestSnap)
+      renderLiveOpsHud(latestSnap, true)
     })
   }
   for (const el of body.querySelectorAll('[data-hud-dec]')) {
@@ -493,8 +720,7 @@ document.getElementById('attn-needme').addEventListener('click', () => {
 document.getElementById('live-ops-toggle').addEventListener('click', () => {
   const hud = document.getElementById('live-ops-hud')
   const willExpand = hud.classList.contains('collapsed')
-  hud.classList.toggle('collapsed')
-  document.getElementById('live-ops-caret').textContent = hud.classList.contains('collapsed') ? '+' : '−'
+  setLiveOpsCollapsed(!willExpand)
   if (willExpand && window.innerWidth <= 780 && !drawerEl.classList.contains('collapsed')) {
     setDrawerCollapsed(true)
   }
@@ -502,13 +728,28 @@ document.getElementById('live-ops-toggle').addEventListener('click', () => {
 
 window.addEventListener('resize', () => {
   if (window.innerWidth <= 780 && !drawerEl.classList.contains('collapsed')) {
-    const hud = document.getElementById('live-ops-hud')
-    if (hud && !hud.classList.contains('collapsed')) {
-      hud.classList.add('collapsed')
-      const caret = document.getElementById('live-ops-caret')
-      if (caret) caret.textContent = '+'
-    }
+    setLiveOpsCollapsed(true)
   }
+  updateSquadRailTop()
+})
+
+// Wire Global Squad Fold Controls & Compact Squad Rail
+document.getElementById('btn-fold-idle')?.addEventListener('click', () => {
+  scene.foldIdleSquads()
+  syncSquadControls()
+})
+document.getElementById('btn-expand-all')?.addEventListener('click', () => {
+  scene.expandAllSquads()
+  syncSquadControls()
+})
+document.getElementById('squad-rail')?.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-rail-squad]')
+  if (!btn) return
+  const id = btn.dataset.railSquad
+  if (!id) return
+  const sq = latestSnap?.squads?.find((s) => s.id === id)
+  scene.focusSquad(id)
+  drawer.selectEntity({ kind: 'squad', id, label: sq?.name || id, squadId: id })
 })
 
 // Wire HUD Controls
@@ -678,6 +919,12 @@ function collectBundleSpecsFromSnap(snap) {
   ]
   const squads = snap?.squads || []
   const squadById = new Map(squads.map((s) => [s.id, s]))
+  for (const s of squads) {
+    specs.push({
+      blueprintId: 'squad-beacon',
+      colorHex: s.colorHex || '#00f0ff'
+    })
+  }
   for (const b of snap?.bots || []) {
     const sq = squadById.get(b.squadId)
     specs.push({
@@ -717,7 +964,8 @@ function collectBundleSpecsFromSnap(snap) {
     { blueprintId: 'host-carrier', colorHex: '#ef4444' },
     { blueprintId: 'host-carrier', colorHex: '#38bdf8' },
     { blueprintId: 'host-carrier', colorHex: '#475569' },
-    { blueprintId: 'worker-pod', colorHex: '#00ff9d' }
+    { blueprintId: 'worker-pod', colorHex: '#00ff9d' },
+    { blueprintId: 'squad-beacon', colorHex: '#00f0ff' }
   ]).catch(() => undefined)
 
   try {

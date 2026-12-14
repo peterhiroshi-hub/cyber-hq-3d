@@ -1,6 +1,6 @@
 {
   "name": "cyber-hq-3d",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Cyber HQ 3D · Mecha Command OS — standalone 3D Orca plugin powered by Sculta-3D WASM and Three.js PBR",

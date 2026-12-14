@@ -12,6 +12,7 @@ export type BlueprintId =
   | 'memory-cube'
   | 'skill-cartridge'
   | 'mcp-pylon'
+  | 'squad-beacon'
 
 export type BlueprintCategory = 'mecha' | 'core' | 'host' | 'worker' | 'knowledge'
 
@@ -123,6 +124,13 @@ export const SCULTA_BLUEPRINTS: readonly ScultaBlueprintMeta[] = [
     category: 'knowledge',
     description: 'Tapered energy relay pylon with toroidal flux coils, parabolic dish & emitter core',
     defaultAccentHex: '#f59e0b'
+  },
+  {
+    id: 'squad-beacon',
+    name: 'GeoFront Squad Command Beacon',
+    category: 'core',
+    description: 'Octagonal armored plinth, illuminated flux collar, tapered command mast and faceted holographic crest',
+    defaultAccentHex: '#00f0ff'
   }
 ] as const
 
@@ -663,6 +671,28 @@ dish = revolve([(0.01, 1.56), (0.28, 1.56), (0.44, 1.84), (0.38, 1.88), (0.01, 1
 emitter = sphere(0.16, at=(0, 0, 2.02))
   | smooth(35)
   | mat("mcp_emitter", color=${acc}, metallic=0.25, roughness=0.10, emissive=${emi}, emissive_strength=2.5)
+`.trim()
+
+    case 'squad-beacon':
+      return `
+base = cyl(0.72, 0.22, segs=8, z0=0)
+  | bevel(top_rim, 0.032, segs=2)
+  | mat("crest_basalt", color=(0.10,0.15,0.24), metallic=0.82, roughness=0.31)
+
+band = cyl(0.56, 0.10, segs=8, z0=0.22)
+  | mat("crest_flux", color=${acc}, metallic=0.24, roughness=0.18, emissive=${emi}, emissive_strength=1.8)
+
+stem = loft([(0.32,[(-0.38,-0.22),(0.38,-0.22),(0.38,0.22),(-0.38,0.22)]),(0.56,[(-0.21,-0.13),(0.21,-0.13),(0.21,0.13),(-0.21,0.13)]),(1.04,[(-0.31,-0.17),(0.31,-0.17),(0.31,0.17),(-0.31,0.17)])])
+  | bevel(sharp, 0.012, segs=2)
+  | mat("crest_steel", color=(0.32,0.42,0.55), metallic=0.86, roughness=0.23)
+
+lens = cyl(0.40, 0.12, segs=8, z0=1.04)
+  | bevel(top_rim, 0.014, segs=2)
+  | mat("crest_flux", color=${acc}, metallic=0.24, roughness=0.18, emissive=${emi}, emissive_strength=1.8)
+
+crown = loft([(1.16,[(-0.12,-0.08),(0.12,-0.08),(0.12,0.08),(-0.12,0.08)]),(1.86,[(-0.54,-0.12),(0.54,-0.12),(0.54,0.12),(-0.54,0.12)]),(2.34,[(-0.035,-0.03),(0.035,-0.03),(0.035,0.03),(-0.035,0.03)])])
+  | bevel(sharp, 0.008, segs=2)
+  | mat("crest_prism", color=${acc}, metallic=0.32, roughness=0.14, emissive=${emi}, emissive_strength=0.85)
 `.trim()
   }
 }

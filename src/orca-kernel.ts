@@ -22,6 +22,7 @@ import type {
   SkillItem,
   SkillsActionInput,
   SkillsQueryInput,
+  SquadCategory,
   SquadColor,
   SquadNamedColor,
   TeamSquadConfig,
@@ -108,6 +109,74 @@ export function inferBotRole(name: string, purpose = ''): BotRole {
   const fromName = matchBotRoleText(name)
   if (fromName !== 'other') return fromName
   return matchBotRoleText(purpose)
+}
+
+const CREATIVE_UNICODE_RE =
+  /\u521b\u610f|\u8fbe\u82ac\u5947|\u8c03\u8272|\u526a\u8f91|\u52a8\u6548|\u89c6\u9891|\u5f71\u89c6/u
+
+const CREATIVE_ENGLISH_RE =
+  /(?:^|[^a-z0-9])(?:creative|motion|ae|lut|video|videostudio|da[\s_-]*vinci|colorist|colourist|after[\s_-]*effects|motion[\s_-]*graphics?)(?=$|[^a-z0-9])/i
+
+export function normalizeClusterText(value: string): string {
+  return String(value || '')
+    .normalize('NFKC')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .trim()
+    .toLowerCase()
+}
+
+function tokenizeClusterWords(value: string): string[] {
+  return normalizeClusterText(value)
+    .split(/[\s_-]+/)
+    .filter(Boolean)
+}
+
+export function isCreativeRole(name: string, purpose = ''): boolean {
+  const fromName = normalizeClusterText(name)
+  if (CREATIVE_UNICODE_RE.test(fromName) || CREATIVE_ENGLISH_RE.test(fromName)) return true
+  if (!purpose) return false
+  const combined = normalizeClusterText(`${name} ${purpose}`)
+  return CREATIVE_UNICODE_RE.test(combined) || CREATIVE_ENGLISH_RE.test(combined)
+}
+
+export function isVideoStudioGroup(group: Pick<LocalBotRecord, 'name' | 'dirName'>): boolean {
+  const key = normalizeClusterText(`${group.name} ${group.dirName}`).replace(/[\s_-]+/g, '')
+  return key.includes('videostudio')
+}
+
+export function enrichSquads(squads: TeamSquadConfig[], bots: BotNodeInfo[]): TeamSquadConfig[] {
+  const byId = new Map(bots.map((bot) => [bot.id, bot]))
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+
+  return squads.map((sq) => {
+    const members = sq.botIds
+      .map((id) => byId.get(id))
+      .filter((b): b is BotNodeInfo => Boolean(b))
+
+    const rank = (bot: BotNodeInfo): number => {
+      if (sq.id === 'squad-command') {
+        return bot.role === 'copilot' ? 0 : 3
+      }
+      if (bot.role === 'leader') return 0
+      if (bot.role === 'copilot') return 1
+      return 2
+    }
+
+    const ranked = [...members].sort((a, b) => rank(a) - rank(b) || compare(a.id, b.id))
+    const previous = members.find((b) => b.id === sq.leaderBotId)
+    const leader =
+      previous && ranked.length && rank(previous) === rank(ranked[0])
+        ? previous
+        : ranked[0]
+
+    return {
+      ...sq,
+      memberCount: members.length,
+      leaderBotId: leader?.id ?? null,
+      workingCount: members.filter((b) => b.state === 'working').length,
+      needsYouCount: members.reduce((sum, b) => sum + Math.max(0, b.needsYouCount), 0)
+    }
+  })
 }
 
 export function defaultBlueprintForRole(role: BotRole, themeMode: 'hybrid' | 'gundam' | 'eva' = 'hybrid'): BlueprintId {
@@ -366,188 +435,400 @@ export class OrcaKernelService {
     bots: BotNodeInfo[],
     groups: LocalBotRecord[],
     existingSquads: TeamSquadConfig[] = [],
-    themeMode: 'hybrid' | 'gundam' | 'eva' = 'hybrid'
+    themeMode: 'hybrid' | 'gundam' | 'eva' = 'hybrid',
+    purposeByBot: ReadonlyMap<string, string> = new Map(),
+    excludeSquadIds: ReadonlySet<string> = new Set()
   ): TeamSquadConfig[] {
-    if (existingSquads.length > 0) {
-      const validBotIds = new Set(bots.map((b) => b.id))
-      const assigned = new Set<string>()
-      const cleaned = existingSquads.map((sq, idx) => {
-        const filteredIds = sq.botIds.filter((id) => {
-          if (!validBotIds.has(id) || assigned.has(id)) return false
-          assigned.add(id)
-          return true
-        })
-        const colorName = sq.color || SQUAD_COLOR_ORDER[idx % SQUAD_COLOR_ORDER.length]
-        return {
-          ...sq,
-          color: colorName,
-          colorHex: resolveSquadHex(colorName),
-          blueprintId: isValidBlueprintId(sq.blueprintId) ? sq.blueprintId : 'gundam-command',
-          botIds: filteredIds
-        }
-      })
-      const unassigned = bots.filter((b) => !assigned.has(b.id))
-      if (unassigned.length > 0) {
-        let defaultSquad = cleaned.find((s) => s.id === 'squad-command') || cleaned[0]
-        if (!defaultSquad) {
-          defaultSquad = {
-            id: 'squad-command',
-            name: 'Command Wing',
-            color: 'cyan',
-            colorHex: SQUAD_COLOR_HEX.cyan,
-            blueprintId: defaultBlueprintForRole('copilot', themeMode),
-            overrideBlueprint: false,
-            botIds: []
-          }
-          cleaned.push(defaultSquad)
-        }
-        for (const b of unassigned) defaultSquad.botIds.push(b.id)
-      }
-      return cleaned
-    }
-
-    const assigned = new Set<string>()
-    const groupSeeds: Array<{
-      id: string
-      name: string
-      blueprintId: BlueprintId
-      botIds: string[]
-      groupDir: string
-      purpose: string | null
-      memberCount: number
-    }> = []
-
+    const compareId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
     const capitalizeFirst = (word: string) => (word ? word.charAt(0).toUpperCase() + word.slice(1) : '')
 
-    for (const g of groups) {
-      const groupToken = g.dirName
-        .replace(/^group-/i, '')
-        .replace(/-(?:xp-)?team$|-squad$/i, '')
-        .toLowerCase()
+    const orderedBots = [...bots].sort((a, b) => compareId(a.id, b.id))
+    const orderedGroups = [...groups].sort((a, b) => compareId(a.dirName, b.dirName))
+    const validBots = new Map(orderedBots.map((b) => [b.id, b]))
 
-      const matchedBots: BotNodeInfo[] = []
-      for (const m of g.members) {
-        const hit = bots.find((b) => b.name === m || b.id === m || b.dirName === m)
-        if (hit && !assigned.has(hit.id)) {
-          matchedBots.push(hit)
-          assigned.add(hit.id)
+    // Unambiguous alias indexes for resolving explicit group members
+    const dirCounts = new Map<string, number>()
+    const nameCounts = new Map<string, number>()
+    const byDirName = new Map<string, string>()
+    const byName = new Map<string, string>()
+    for (const b of orderedBots) {
+      if (b.dirName) dirCounts.set(b.dirName, (dirCounts.get(b.dirName) || 0) + 1)
+      if (b.name) nameCounts.set(b.name, (nameCounts.get(b.name) || 0) + 1)
+    }
+    for (const b of orderedBots) {
+      if (b.dirName && dirCounts.get(b.dirName) === 1) byDirName.set(b.dirName, b.id)
+      if (b.name && nameCounts.get(b.name) === 1) byName.set(b.name, b.id)
+    }
+    const resolveMemberRef = (ref: string): BotNodeInfo | undefined => {
+      const exact = validBots.get(ref)
+      if (exact) return exact
+      const dirHit = byDirName.get(ref)
+      if (dirHit) return validBots.get(dirHit)
+      const nameHit = byName.get(ref)
+      if (nameHit) return validBots.get(nameHit)
+      return undefined
+    }
+
+    const inferCategory = (sq: TeamSquadConfig): SquadCategory => {
+      if (sq.category) return sq.category
+      if (sq.id === 'squad-command') return 'command'
+      if (sq.id === 'squad-creative') return 'creative'
+      if (sq.id === 'squad-operations') return 'operations'
+      if (sq.groupDir || sq.id.startsWith('sq-group-')) return 'group'
+      const rawName = (sq.name || '').trim()
+      if (rawName.endsWith(' Squad')) {
+        const stem = rawName.slice(0, -' Squad'.length).trim()
+        const slug = normalizeClusterText(stem).replace(/[^a-z0-9_-]/g, '')
+        if (slug && sq.id === `sq-${slug}` && !sq.overrideBlueprint && !sq.customModelKey) {
+          return 'prefix'
         }
       }
+      return 'custom'
+    }
 
-      if (groupToken.length >= 2) {
-        for (const b of bots) {
-          if (assigned.has(b.id)) continue
-          const firstWord = (b.name.trim().split(/[\s-]+/)[0] || '').toLowerCase()
-          if (firstWord && (firstWord === groupToken || firstWord.startsWith(groupToken))) {
-            matchedBots.push(b)
-            assigned.add(b.id)
+    const prevSquadByBot = new Map<string, string>()
+    const existingById = new Map<string, {
+      sq: TeamSquadConfig
+      category: SquadCategory
+      isLegacyV020: boolean
+      manualBotIds: string[]
+      excludedBotIds: string[]
+    }>()
+    const ambiguousLegacyOwner = new Map<string, string>()
+
+    for (const sq of existingSquads) {
+      if (excludeSquadIds.has(sq.id)) continue
+      const isLegacyV020 = sq.category === undefined && sq.manualBotIds === undefined
+      const category = inferCategory(sq)
+      const rawBotIds = Array.isArray(sq.botIds) ? sq.botIds : []
+      for (const bid of rawBotIds) {
+        if (validBots.has(bid) && !prevSquadByBot.has(bid)) {
+          prevSquadByBot.set(bid, sq.id)
+        }
+      }
+      const manualBotIds = Array.isArray(sq.manualBotIds)
+        ? sq.manualBotIds.filter((id) => validBots.has(id) && (sq.id !== 'squad-command' || validBots.get(id)!.role === 'copilot'))
+        : isLegacyV020 && category === 'custom'
+          ? rawBotIds.filter((id) => validBots.has(id))
+          : []
+      const excludedBotIds = Array.isArray(sq.excludedBotIds) ? [...new Set(sq.excludedBotIds)] : []
+      existingById.set(sq.id, { sq, category, isLegacyV020, manualBotIds, excludedBotIds })
+
+      if (isLegacyV020 && sq.id !== 'squad-command') {
+        for (const bid of rawBotIds) {
+          if (validBots.has(bid) && !ambiguousLegacyOwner.has(bid) && !excludedBotIds.includes(bid)) {
+            ambiguousLegacyOwner.set(bid, sq.id)
           }
         }
       }
+    }
 
-      // Skip empty 0-member placeholder/test group folders during auto-seeding
-      if (matchedBots.length === 0) continue
+    const owners = new Map<string, string>()
+    const manualAssignedBySquad = new Map<string, Set<string>>()
+    const claim = (botId: string, squadId: string, isManual = false): boolean => {
+      if (excludeSquadIds.has(squadId)) return false
+      const bot = validBots.get(botId)
+      if (!bot || owners.has(botId)) return false
+      if (squadId === 'squad-command' && bot.role !== 'copilot') return false
+      owners.set(botId, squadId)
+      if (isManual) {
+        let set = manualAssignedBySquad.get(squadId)
+        if (!set) {
+          set = new Set<string>()
+          manualAssignedBySquad.set(squadId, set)
+        }
+        set.add(botId)
+      }
+      return true
+    }
 
+    // Priority 1: Valid explicit operator assignment
+    for (const [sqId, meta] of existingById.entries()) {
+      for (const bid of meta.manualBotIds) {
+        claim(bid, sqId, true)
+      }
+    }
+
+    // Priority 2: Explicit membership in an Orca Group
+    const explicitGroupCandidates = new Map<string, string[]>()
+    const explicitGroupMemberCount = new Map<string, number>()
+    for (const g of orderedGroups) {
+      const sqId = `sq-${g.dirName}`
+      if (excludeSquadIds.has(sqId)) continue
+      const excluded = new Set(existingById.get(sqId)?.excludedBotIds || [])
+      let count = 0
+      for (const m of g.members) {
+        const bot = resolveMemberRef(m)
+        if (!bot || excluded.has(bot.id)) continue
+        count += 1
+        if (owners.has(bot.id)) continue
+        const list = explicitGroupCandidates.get(bot.id) || []
+        if (!list.includes(sqId)) list.push(sqId)
+        explicitGroupCandidates.set(bot.id, list)
+      }
+      explicitGroupMemberCount.set(sqId, count)
+    }
+
+    for (const bot of orderedBots) {
+      const candidates = explicitGroupCandidates.get(bot.id)
+      if (!candidates?.length || owners.has(bot.id)) continue
+      const prevSq = prevSquadByBot.get(bot.id)
+      const chosen = prevSq && candidates.includes(prevSq) ? prevSq : candidates[0]
+      claim(bot.id, chosen)
+    }
+
+    // Select canonical VideoStudio group when available (largest explicit membership, tie-break by dirName)
+    const videoStudioCandidates = orderedGroups
+      .filter((g) => !excludeSquadIds.has(`sq-${g.dirName}`) && isVideoStudioGroup(g))
+      .sort((a, b) => {
+        const countA = explicitGroupMemberCount.get(`sq-${a.dirName}`) || 0
+        const countB = explicitGroupMemberCount.get(`sq-${b.dirName}`) || 0
+        return countB - countA || compareId(a.dirName, b.dirName)
+      })
+    const videoStudioGroup = videoStudioCandidates[0] || null
+    const videoStudioId = videoStudioGroup ? `sq-${videoStudioGroup.dirName}` : null
+
+    // Priority 3: Coordinator role copilot -> Command Wing
+    // Priority 4: Creative/media semantic classification -> VideoStudio or Creative Studio
+    for (const bot of orderedBots) {
+      if (owners.has(bot.id)) continue
+      if (bot.role === 'copilot') {
+        claim(bot.id, 'squad-command')
+        continue
+      }
+      const purpose = purposeByBot.get(bot.id) || ''
+      if (isCreativeRole(bot.name, purpose)) {
+        const excludedFromVs = videoStudioId ? (existingById.get(videoStudioId)?.excludedBotIds || []).includes(bot.id) : true
+        const target = videoStudioId && !excludedFromVs ? videoStudioId : 'squad-creative'
+        claim(bot.id, target)
+      }
+    }
+
+    // Priority 5: Exact normalized group-prefix match (token boundary)
+    const groupPrefixToken = (dirName: string): string =>
+      dirName
+        .replace(/^group-/i, '')
+        .replace(/-(?:xp-)?team$|-squad$/i, '')
+
+    for (const g of orderedGroups) {
+      const sqId = `sq-${g.dirName}`
+      if (excludeSquadIds.has(sqId)) continue
+      const excluded = new Set(existingById.get(sqId)?.excludedBotIds || [])
+      const gTokens = tokenizeClusterWords(groupPrefixToken(g.dirName))
+      if (!gTokens.length) continue
+      for (const bot of orderedBots) {
+        if (owners.has(bot.id) || excluded.has(bot.id)) continue
+        const bTokens = tokenizeClusterWords(bot.name)
+        if (bTokens.length >= gTokens.length && gTokens.every((t, i) => bTokens[i] === t)) {
+          claim(bot.id, sqId)
+        }
+      }
+    }
+
+    // v0.2.0 migration rule 5: Preserve ambiguous existing non-command assignments when provenance cannot be recovered
+    for (const bot of orderedBots) {
+      if (owners.has(bot.id)) continue
+      const legacySqId = ambiguousLegacyOwner.get(bot.id)
+      if (legacySqId && existingById.has(legacySqId)) {
+        claim(bot.id, legacySqId, true)
+      }
+    }
+
+    // Priority 6: Shared prefix containing at least two remaining bots
+    const prefixBuckets = new Map<string, BotNodeInfo[]>()
+    for (const bot of orderedBots) {
+      if (owners.has(bot.id)) continue
+      const tok = tokenizeClusterWords(bot.name)[0] || ''
+      if (!tok) continue
+      const list = prefixBuckets.get(tok) || []
+      list.push(bot)
+      prefixBuckets.set(tok, list)
+    }
+
+    const usedIds = new Set<string>([
+      'squad-command',
+      'squad-creative',
+      'squad-operations',
+      ...orderedGroups.map((g) => `sq-${g.dirName}`),
+      ...existingSquads.map((s) => s.id),
+      ...excludeSquadIds
+    ])
+    const prefixDefs = new Map<string, { id: string; name: string; blueprintId: BlueprintId }>()
+    const sortedPrefixKeys = [...prefixBuckets.keys()].sort(compareId)
+    for (const key of sortedPrefixKeys) {
+      const list = prefixBuckets.get(key)!
+      if (list.length < 2) continue
+      const asciiSlug = key.replace(/[^a-z0-9_-]/g, '')
+      const baseId = asciiSlug ? `sq-${asciiSlug}` : ''
+      const existingMatch = existingSquads.find((s) => {
+        if (excludeSquadIds.has(s.id)) return false
+        if (baseId && s.id === baseId) return true
+        return tokenizeClusterWords(s.name.replace(/ Squad$/i, ''))[0] === key && inferCategory(s) === 'prefix'
+      })
+      let sqId: string
+      if (existingMatch) {
+        sqId = existingMatch.id
+      } else if (baseId && !usedIds.has(baseId)) {
+        sqId = baseId
+      } else {
+        const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 8)
+        sqId = asciiSlug ? `sq-${asciiSlug}-${hash}` : `sq-${hash}`
+      }
+      if (excludeSquadIds.has(sqId)) continue
+      usedIds.add(sqId)
+      const rawToken = list[0].name.trim().split(/[\s_-]+/)[0] || key
+      prefixDefs.set(sqId, {
+        id: sqId,
+        name: `${capitalizeFirst(rawToken)} Squad`,
+        blueprintId: defaultBlueprintForRole(list[0]?.role || 'delivery', themeMode)
+      })
+      for (const b of list) claim(b.id, sqId)
+    }
+
+    // Priority 7: Operations Reserve fallback
+    for (const bot of orderedBots) {
+      if (owners.has(bot.id)) continue
+      claim(bot.id, 'squad-operations')
+    }
+
+    // Group bots per squad preserving existing member order then appending newly assigned bots
+    const botsBySquad = new Map<string, string[]>()
+    for (const [sqId, meta] of existingById.entries()) {
+      const kept = (meta.sq.botIds || []).filter((bid) => owners.get(bid) === sqId)
+      botsBySquad.set(sqId, kept)
+    }
+    for (const bot of orderedBots) {
+      const sqId = owners.get(bot.id)
+      if (!sqId) continue
+      const arr = botsBySquad.get(sqId) || []
+      if (!arr.includes(bot.id)) arr.push(bot.id)
+      botsBySquad.set(sqId, arr)
+    }
+
+    const groupBySqId = new Map(orderedGroups.map((g) => [`sq-${g.dirName}`, g]))
+    const computeGroupDisplayName = (g: LocalBotRecord, memberIds: string[]): string => {
       const hasFriendlyName =
         Boolean(g.name) &&
         g.name !== g.dirName &&
         !/^group-/i.test(g.name) &&
         !/-team$/i.test(g.name)
-
-      let displayName = g.name
-      if (!hasFriendlyName) {
-        const rawFirstWords = matchedBots
-          .map((b) => b.name.trim().split(/[\s-]+/)[0] || '')
-          .filter(Boolean)
-        const lowerFirstWords = new Set(rawFirstWords.map((w) => w.toLowerCase()))
-        const tokenLabel =
-          lowerFirstWords.size === 1 && rawFirstWords[0]
-            ? capitalizeFirst(rawFirstWords[0])
-            : capitalizeFirst(groupToken)
-        displayName = `${tokenLabel} Squad`
-      }
-
-      groupSeeds.push({
-        id: `sq-${g.dirName}`,
-        name: displayName,
-        blueprintId: defaultBlueprintForRole(inferBotRole(displayName, g.purpose), themeMode),
-        botIds: matchedBots.map((b) => b.id),
-        groupDir: g.dirName,
-        purpose: g.purpose || null,
-        memberCount: matchedBots.length
-      })
+      if (hasFriendlyName) return g.name
+      const memberBots = memberIds.map((id) => validBots.get(id)).filter((b): b is BotNodeInfo => Boolean(b))
+      const rawFirstWords = memberBots
+        .map((b) => b.name.trim().split(/[\s-]+/)[0] || '')
+        .filter(Boolean)
+      const lowerFirstWords = new Set(rawFirstWords.map((w) => w.toLowerCase()))
+      const gTok = groupPrefixToken(g.dirName)
+      const tokenLabel =
+        lowerFirstWords.size === 1 && rawFirstWords[0]
+          ? capitalizeFirst(rawFirstWords[0])
+          : capitalizeFirst(gTok)
+      return `${tokenLabel} Squad`
     }
 
-    // Cluster remaining bots by role (copilot -> Command Wing) and multi-bot prefix (space or hyphen)
-    const remaining = bots.filter((b) => !assigned.has(b.id))
-    const commandBots: BotNodeInfo[] = []
-    const byPrefix = new Map<string, BotNodeInfo[]>()
-
-    for (const b of remaining) {
-      if (b.role === 'copilot') {
-        commandBots.push(b)
-        continue
-      }
-      const rawFirst = b.name.trim().split(/[\s-]+/)[0] || ''
-      const key = rawFirst.toLowerCase()
-      if (!key) {
-        commandBots.push(b)
-        continue
-      }
-      const list = byPrefix.get(key) || []
-      list.push(b)
-      byPrefix.set(key, list)
+    // Build final ordered squad list (Command Wing first, then existing squads, then new squads)
+    const orderedSquadIds: string[] = []
+    const addOrderedId = (id: string) => {
+      if (excludeSquadIds.has(id) || orderedSquadIds.includes(id)) return
+      const members = botsBySquad.get(id) || []
+      const meta = existingById.get(id)
+      if (members.length === 0 && meta?.category !== 'custom') return
+      orderedSquadIds.push(id)
     }
 
-    const prefixSeeds: Array<{
-      id: string
-      name: string
-      blueprintId: BlueprintId
-      botIds: string[]
-    }> = []
+    addOrderedId('squad-command')
+    for (const sq of existingSquads) {
+      if (sq.id !== 'squad-command') addOrderedId(sq.id)
+    }
+    for (const g of orderedGroups) addOrderedId(`sq-${g.dirName}`)
+    addOrderedId('squad-creative')
+    for (const sqId of [...prefixDefs.keys()].sort(compareId)) addOrderedId(sqId)
+    addOrderedId('squad-operations')
 
-    for (const [key, list] of byPrefix.entries()) {
-      if (list.length < 2) {
-        commandBots.push(...list)
-        continue
+    const usedColors = new Set<string>()
+    for (const id of orderedSquadIds) {
+      const existing = existingById.get(id)?.sq
+      if (existing && isValidSquadColor(existing.color)) {
+        usedColors.add(String(existing.color).toLowerCase())
       }
-      const rawToken = list[0].name.trim().split(/[\s-]+/)[0] || key
-      const title = `${capitalizeFirst(rawToken)} Squad`
-      prefixSeeds.push({
-        id: `sq-${key.replace(/[^a-z0-9_-]/g, '')}`,
-        name: title,
-        blueprintId: defaultBlueprintForRole(list[0]?.role || 'delivery', themeMode),
-        botIds: list.map((b) => b.id)
-      })
+    }
+    let fallbackColorIdx = 0
+    const allocateColor = (preferred?: SquadColor): { color: SquadColor; colorHex: string } => {
+      if (preferred && isValidSquadColor(preferred)) {
+        usedColors.add(String(preferred).toLowerCase())
+        return { color: preferred, colorHex: resolveSquadHex(preferred) }
+      }
+      const unused = SQUAD_COLOR_ORDER.find((c) => !usedColors.has(c))
+      if (unused) {
+        usedColors.add(unused)
+        return { color: unused, colorHex: SQUAD_COLOR_HEX[unused] }
+      }
+      const c = SQUAD_COLOR_ORDER[fallbackColorIdx % SQUAD_COLOR_ORDER.length]
+      fallbackColorIdx += 1
+      return { color: c, colorHex: SQUAD_COLOR_HEX[c] }
     }
 
-    const squads: TeamSquadConfig[] = []
-    const hasCommandWing = commandBots.length > 0 || (groupSeeds.length === 0 && prefixSeeds.length === 0)
-    if (hasCommandWing) {
-      squads.push({
-        id: 'squad-command',
-        name: 'Command Wing',
-        color: 'cyan',
-        colorHex: SQUAD_COLOR_HEX.cyan,
-        blueprintId: defaultBlueprintForRole('copilot', themeMode),
-        overrideBlueprint: false,
-        botIds: commandBots.map((b) => b.id)
-      })
-    }
+    const result: TeamSquadConfig[] = []
+    for (const id of orderedSquadIds) {
+      const meta = existingById.get(id)
+      const existing = meta?.sq
+      const botIds = botsBySquad.get(id) || []
+      const grp = groupBySqId.get(id)
+      const prefixDef = prefixDefs.get(id)
 
-    const colorOffset = hasCommandWing ? 1 : 0
-    for (const seed of [...groupSeeds, ...prefixSeeds]) {
-      const idx = squads.length === 0 ? 0 : squads.length - (hasCommandWing ? 1 : 0) + colorOffset
-      const color = SQUAD_COLOR_ORDER[idx % SQUAD_COLOR_ORDER.length]
-      squads.push({
-        ...seed,
+      let category: SquadCategory = meta?.category || 'custom'
+      let defaultName = existing?.name || id
+      let defaultBp: BlueprintId = defaultBlueprintForRole('delivery', themeMode)
+      let preferredColor: SquadColor | undefined = existing?.color
+
+      if (id === 'squad-command') {
+        category = 'command'
+        defaultName = existing?.name || 'Command Wing'
+        defaultBp = defaultBlueprintForRole('copilot', themeMode)
+        preferredColor = existing?.color || 'cyan'
+      } else if (grp) {
+        category = 'group'
+        defaultName = existing?.name || computeGroupDisplayName(grp, botIds)
+        defaultBp = defaultBlueprintForRole(inferBotRole(defaultName, grp.purpose), themeMode)
+      } else if (id === 'squad-creative') {
+        category = 'creative'
+        defaultName = existing?.name || 'Creative Studio'
+        defaultBp = defaultBlueprintForRole('product', themeMode)
+      } else if (id === 'squad-operations') {
+        category = 'operations'
+        defaultName = existing?.name || 'Operations Reserve'
+        defaultBp = defaultBlueprintForRole('delivery', themeMode)
+      } else if (prefixDef) {
+        category = 'prefix'
+        defaultName = existing?.name || prefixDef.name
+        defaultBp = prefixDef.blueprintId
+      }
+
+      const { color, colorHex } = allocateColor(preferredColor)
+      const blueprintId = existing && isValidBlueprintId(existing.blueprintId) ? existing.blueprintId : defaultBp
+      const manualBotIds = [...(manualAssignedBySquad.get(id) || [])]
+      const excludedBotIds = (meta?.excludedBotIds || []).filter((bid) => validBots.has(bid))
+
+      result.push({
+        id,
+        name: defaultName,
         color,
-        colorHex: SQUAD_COLOR_HEX[color],
-        overrideBlueprint: false
+        colorHex,
+        blueprintId,
+        overrideBlueprint: existing?.overrideBlueprint ?? false,
+        customModelKey: existing?.customModelKey ?? null,
+        botIds,
+        groupDir: grp ? grp.dirName : existing?.groupDir ?? null,
+        purpose: grp ? grp.purpose || null : existing?.purpose ?? null,
+        memberCount: botIds.length,
+        category,
+        leaderBotId: existing?.leaderBotId ?? null,
+        manualBotIds,
+        ...(excludedBotIds.length ? { excludedBotIds } : {})
       })
     }
 
-    return squads
+    return result
   }
 
   applySquadsToBots(bots: BotNodeInfo[], squads: TeamSquadConfig[]): BotNodeInfo[] {
@@ -915,12 +1196,31 @@ export class OrcaKernelService {
     }
   }
 
-  applySquadMutation(squads: TeamSquadConfig[], input: ManageSquadInput, themeMode: 'hybrid' | 'gundam' | 'eva'): {
+  applySquadMutation(
+    squads: TeamSquadConfig[],
+    input: ManageSquadInput,
+    themeMode: 'hybrid' | 'gundam' | 'eva',
+    context: {
+      bots?: BotNodeInfo[]
+      groups?: LocalBotRecord[]
+      purposeByBot?: ReadonlyMap<string, string>
+    } = {}
+  ): {
     ok: boolean
     squads: TeamSquadConfig[]
     detail: string
   } {
-    const next = squads.map((s) => ({ ...s, botIds: [...s.botIds] }))
+    const next: TeamSquadConfig[] = squads.map((s) => ({
+      ...s,
+      botIds: [...s.botIds],
+      manualBotIds: Array.isArray(s.manualBotIds) ? [...s.manualBotIds] : [],
+      excludedBotIds: Array.isArray(s.excludedBotIds) ? [...s.excludedBotIds] : []
+    }))
+    const resolveBot = (rawId: string): BotNodeInfo | undefined => {
+      const list = context.bots || []
+      return list.find((b) => b.id === rawId) || list.find((b) => b.dirName === rawId) || list.find((b) => b.name === rawId)
+    }
+
     switch (input.action) {
       case 'create': {
         const name = sanitizeSingleLineInput(input.name, 48)
@@ -934,10 +1234,12 @@ export class OrcaKernelService {
           ? input.blueprintId
           : defaultBlueprintForRole('delivery', themeMode)
         const botIds = Array.isArray(input.botIds)
-          ? input.botIds.filter((b) => isValidEntityId(b) || isValidBotName(b))
+          ? [...new Set(input.botIds.filter((b) => isValidEntityId(b) || isValidBotName(b)).map((b) => resolveBot(b)?.id || b))]
           : []
         for (const sq of next) {
           sq.botIds = sq.botIds.filter((idVal) => !botIds.includes(idVal))
+          sq.manualBotIds = (sq.manualBotIds || []).filter((idVal) => !botIds.includes(idVal))
+          sq.excludedBotIds = (sq.excludedBotIds || []).filter((idVal) => !botIds.includes(idVal))
         }
         next.push({
           id,
@@ -946,7 +1248,10 @@ export class OrcaKernelService {
           colorHex: resolveSquadHex(color),
           blueprintId,
           overrideBlueprint: false,
-          botIds
+          botIds,
+          memberCount: botIds.length,
+          category: 'custom',
+          manualBotIds: [...botIds]
         })
         return { ok: true, squads: next, detail: `Created Squad ${name}` }
       }
@@ -980,22 +1285,77 @@ export class OrcaKernelService {
         if (!sq || (!isValidEntityId(input.botId) && !isValidBotName(input.botId))) {
           return { ok: false, squads, detail: 'Invalid Squad or Bot' }
         }
-        for (const s of next) s.botIds = s.botIds.filter((b) => b !== input.botId)
-        sq.botIds.push(input.botId)
-        return { ok: true, squads: next, detail: `Assigned ${input.botId} to ${sq.name}` }
+        const resolved = resolveBot(input.botId)
+        const targetBotId = resolved?.id || input.botId
+        if (sq.id === 'squad-command' && resolved && resolved.role !== 'copilot') {
+          return { ok: false, squads, detail: 'Command Wing accepts copilot Bots only' }
+        }
+        for (const s of next) {
+          s.botIds = s.botIds.filter((b) => b !== targetBotId)
+          s.manualBotIds = (s.manualBotIds || []).filter((b) => b !== targetBotId)
+          s.excludedBotIds = (s.excludedBotIds || []).filter((b) => b !== targetBotId)
+        }
+        sq.botIds.push(targetBotId)
+        if (!sq.manualBotIds) sq.manualBotIds = []
+        if (!sq.manualBotIds.includes(targetBotId)) sq.manualBotIds.push(targetBotId)
+        sq.memberCount = sq.botIds.length
+        return { ok: true, squads: next, detail: `Assigned ${resolved?.name || targetBotId} to ${sq.name}` }
       }
       case 'ejectBot': {
         const sq = next.find((s) => s.id === input.squadId)
         if (!sq) return { ok: false, squads, detail: 'Squad not found' }
-        sq.botIds = sq.botIds.filter((b) => b !== input.botId)
-        return { ok: true, squads: next, detail: `Ejected ${input.botId} from ${sq.name}` }
+        const resolved = resolveBot(input.botId)
+        const targetBotId = resolved?.id || input.botId
+        sq.botIds = sq.botIds.filter((b) => b !== targetBotId)
+        sq.manualBotIds = (sq.manualBotIds || []).filter((b) => b !== targetBotId)
+        sq.memberCount = sq.botIds.length
+        if (sq.category === 'group' || sq.groupDir || sq.category === 'creative' || sq.category === 'prefix') {
+          if (!sq.excludedBotIds) sq.excludedBotIds = []
+          if (!sq.excludedBotIds.includes(targetBotId)) sq.excludedBotIds.push(targetBotId)
+        }
+        if (sq.id !== 'squad-operations') {
+          let opsSq: TeamSquadConfig | undefined = next.find((s) => s.id === 'squad-operations')
+          if (!opsSq) {
+            const used = new Set(next.map((s) => String(s.color).toLowerCase()))
+            const opsColor = SQUAD_COLOR_ORDER.find((c) => !used.has(c)) || 'amber'
+            opsSq = {
+              id: 'squad-operations',
+              name: 'Operations Reserve',
+              color: opsColor,
+              colorHex: SQUAD_COLOR_HEX[opsColor],
+              blueprintId: defaultBlueprintForRole('delivery', themeMode),
+              overrideBlueprint: false,
+              botIds: [],
+              category: 'operations',
+              manualBotIds: [],
+              excludedBotIds: []
+            }
+            next.push(opsSq)
+          }
+          if (!opsSq.botIds.includes(targetBotId)) opsSq.botIds.push(targetBotId)
+          opsSq.memberCount = opsSq.botIds.length
+        }
+        return { ok: true, squads: next, detail: `Ejected ${resolved?.name || targetBotId} from ${sq.name}` }
       }
       case 'disband': {
         if (next.length <= 1) return { ok: false, squads, detail: 'Cannot disband the last Squad' }
         const idx = next.findIndex((s) => s.id === input.squadId)
         if (idx < 0) return { ok: false, squads, detail: 'Squad not found' }
         const removed = next.splice(idx, 1)[0]
-        next[0].botIds.push(...removed.botIds)
+        if (context.bots && context.bots.length > 0) {
+          const reconciled = this.deriveInitialSquads(
+            context.bots,
+            context.groups || [],
+            next,
+            themeMode,
+            context.purposeByBot || new Map(),
+            new Set([removed.id])
+          )
+          return { ok: true, squads: reconciled, detail: `Disbanded ${removed.name}` }
+        }
+        let opsSq = next.find((s) => s.id === 'squad-operations') || next[0]
+        opsSq.botIds.push(...removed.botIds.filter((idVal) => !opsSq.botIds.includes(idVal)))
+        opsSq.memberCount = opsSq.botIds.length
         return { ok: true, squads: next, detail: `Disbanded ${removed.name}` }
       }
     }
