@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "cyber-hq-3d",
   "name": "Cyber HQ 3D · Mecha Command OS",
-  "version": "0.2.0",
-  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js Studio PBR: Gundam x EVA 3D Command Theater with PMREM IBL & Squad Hangar Sectors, 4-view UI (3D Theater, Fleet & Ops, Rex War Room, Sculta CAD Studio), multi-host & active Bot telemetry, Knowledge Orbitals, and full Orca-kernel control.",
+  "version": "0.3.0",
+  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js Studio PBR: GeoFront Ascension Squad Hangar Islands with elevated Commander Podiums, custom GLSL AT-Field & tactical radar shaders, aggregated Squad-to-Host plasma conduits, Squad-first 2D Dock & compact sidebar rail, Rex War Room, and Sculta CAD Studio.",
   "author": {
     "name": "peterhiroshi-hub",
     "url": "https://github.com/peterhiroshi-hub"
@@ -19,32 +19,32 @@
   "screenshots": [
     {
       "path": "assets/cover.webp",
-      "alt": "Hybrid NERV x UC 3D Theater with Live Ops HUD, Host Carriers, Mecha Hangar, and Executive Brief",
-      "caption": "Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief",
+      "alt": "GeoFront Ascension Hybrid 3D Theater showing Armored Squad Hangar Islands, AT-Field shaders, Host Carriers, and Executive Brief",
+      "caption": "GeoFront Ascension (Hybrid) - Armored Squad Hangar Islands, AT-Field Shaders & Executive Brief",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-gundam.webp",
-      "alt": "Gundam UC Doctrine close-up inside the Mecha Hangar with Studio PBR lighting and Sculta CAD crease edges",
-      "caption": "Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges",
+      "alt": "Gundam UC Doctrine showing Folded Squad Crest Mode, Hangar Formation, and Squad Inspector",
+      "caption": "Gundam UC Doctrine - Folded Squad Crest Mode, Hangar Formation & Squad Inspector",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-eva.webp",
-      "alt": "Fleet and Ops 2D Command Matrix showing GPU/CPU Host telemetry, active Workers, and Squads grid",
-      "caption": "Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid",
+      "alt": "Fleet and Ops Command Matrix displaying collapsible Squad Dock Cards and Multi-Host GPU Telemetry",
+      "caption": "Fleet & Ops Command Matrix - Collapsible Squad Dock Cards & Multi-Host GPU Telemetry",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-rex.webp",
-      "alt": "Rex 1.0.1 War Room and OSC 7501 Cockpit with live terminal stream previews and two-step arm decisions",
-      "caption": "Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions",
+      "alt": "Rex 1.0.1 War Room and OSC 7501 Cockpit displaying trimmed terminal streams and two-step arm decisions",
+      "caption": "Rex 1.0.1 War Room & OSC 7501 Cockpit - Trimmed Streams & Arm Decisions",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-forge.webp",
-      "alt": "Sculta CAD Studio showing pure-Rust WASM 3D PBR rendering, deterministic lint critic, feature inspector, and multi-format export",
-      "caption": "Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export",
+      "alt": "Sculta CAD Studio showing watertight GeoFront Squad Beacon assembly with four FlushContacts and zero lint warnings",
+      "caption": "Sculta CAD Studio - Watertight GeoFront Squad Beacon (4 FlushContacts, 0 Warnings)",
       "theme": "dark"
     }
   ],

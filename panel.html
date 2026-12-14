@@ -71,18 +71,25 @@
           <section class="stage-wrap">
             <canvas id="scene-canvas"></canvas>
             <div id="scene-labels"></div>
+            <nav id="squad-rail" class="squad-rail" aria-label="Squad overview" hidden></nav>
 
             <!-- Collapsible Live Ops & Quick Actions HUD Card -->
             <div class="live-ops-hud" id="live-ops-hud">
-              <div class="live-ops-header" id="live-ops-toggle">
+              <button type="button" class="live-ops-header" id="live-ops-toggle" aria-expanded="true" aria-controls="live-ops-body">
                 <span>LIVE OPS &amp; QUICK ACTIONS</span>
                 <span class="badge" id="live-ops-caret">−</span>
-              </div>
+              </button>
               <div class="live-ops-body" id="live-ops-body"></div>
             </div>
 
             <!-- Hover Tooltip -->
             <div class="hover-pill" id="hover-pill" style="display:none"></div>
+
+            <!-- Global Squad Fold Controls -->
+            <div class="squad-global-actions" id="squad-global-actions">
+              <button class="btn" id="btn-fold-idle" title="Collapse idle Squad Islands to Flagship Crests">Fold Idle</button>
+              <button class="btn" id="btn-expand-all" title="Expand all Squad Islands">Expand All</button>
+            </div>
 
             <!-- Compact Camera Pill -->
             <div class="cam-pill" id="cam-buttons">
@@ -178,17 +185,18 @@
         </div>
         <div class="help-grid">
           <div class="card">
-            <div class="card-title"><span>3D COMMAND RINGS</span></div>
-            <p class="help-text"><strong>Center Core:</strong> NERV MAGI Triad + Ramiel Crystalline Core. Click to view the Executive Fleet Brief.</p>
-            <p class="help-text"><strong>Inner Ring:</strong> Bots grouped by Squad Hangar Sectors. Active/Need-Me units glow &amp; hover elevated.</p>
-            <p class="help-text"><strong>Outer Ring:</strong> Compute Host Carriers (5 live metric bars: CPU, RAM, Disk, GPU, VRAM) + active Worker Drop Pods.</p>
-            <p class="help-text"><strong>High Orbit:</strong> Knowledge Orbitals — LLM Wiki, Memory Vault, Skills Armory, MCP Reactor Grid.</p>
+            <div class="card-title"><span>3D GEOFRONT ARCHITECTURE</span></div>
+            <p class="help-text"><strong>Center Core:</strong> NERV MAGI Triad + Ramiel Crystalline Core inside a hexagonal AT-Field barrier. Click to view the Executive Fleet Brief.</p>
+            <p class="help-text"><strong>Squad Islands:</strong> Each Squad occupies a dedicated armored octagonal hangar island with a raised gold Commander Podium, crescent crew bays, and floating Squad Beacon.</p>
+            <p class="help-text"><strong>Fold &amp; Expand:</strong> Use Fold Idle / Expand All (or any Squad Dock card) to collapse idle islands into compact Flagship Crests while preserving active conduits.</p>
+            <p class="help-text"><strong>Host Carriers &amp; Orbit:</strong> Compute Host Carriers link to Squads via aggregated plasma conduits; High-Orbit Knowledge stations track Wiki, Memory, Skills &amp; MCP.</p>
           </div>
           <div class="card">
-            <div class="card-title"><span>STATUS COLORS &amp; CONTROLS</span></div>
-            <div class="row"><span class="badge ok">GREEN / CYAN</span><span>Working / Online / Flush Contact</span></div>
-            <div class="row"><span class="badge warn">AMBER</span><span>Need Me / Rex Blocked / Near Gap</span></div>
-            <div class="row"><span class="badge crit">CRIMSON</span><span>Offline / Failed / Part Intersection</span></div>
+            <div class="card-title"><span>BARRIERS, RAIL &amp; CONTROLS</span></div>
+            <div class="row"><span class="badge ok">CYAN / MINT</span><span>Active / Working / Normal AT-Field</span></div>
+            <div class="row"><span class="badge warn">AMBER</span><span>Need Me Decision / Attention Barrier</span></div>
+            <div class="row"><span class="badge crit">CRIMSON</span><span>Blocked / Offline / Critical Barrier</span></div>
+            <p class="help-text"><strong>Compact Squad Rail:</strong> In narrow sidebars, unresolved Squad headers dock cleanly into the top rail for one-tap 3D focus.</p>
             <p class="help-text"><strong>Mouse:</strong> Left-drag Orbit · Scroll Zoom · Right-drag Pan · Click Inspect · Dbl-Click Focus.</p>
             <p class="help-text"><strong>Hotkeys:</strong> <code>1-4</code> Camera · <code>5</code> Tour · <code>F</code> Fit · <code>K</code> Command · <code>W</code> Rex War Room · <code>M</code> Sculta Studio · <code>T</code> Theme · <code>R</code> Refresh.</p>
           </div>

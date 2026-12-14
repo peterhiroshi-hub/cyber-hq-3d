@@ -250,6 +250,14 @@ export interface NeedsYouItem {
   rexOscKind?: RexOscKind | null
 }
 
+export type SquadCategory =
+  | 'command'
+  | 'group'
+  | 'creative'
+  | 'prefix'
+  | 'operations'
+  | 'custom'
+
 export interface TeamSquadConfig {
   id: string
   name: string
@@ -262,6 +270,19 @@ export interface TeamSquadConfig {
   groupDir?: string | null
   purpose?: string | null
   memberCount?: number
+  category?: SquadCategory
+  leaderBotId?: string | null
+  workingCount?: number
+  needsYouCount?: number
+  manualBotIds?: string[]
+  excludedBotIds?: string[]
+}
+
+export interface SnapshotRefreshNotice {
+  refreshRequired: true
+  generatedAt: number
+  themeMode: ThemeDoctrine
+  summary: Hq3dSnapshot['summary']
 }
 
 export interface HqOpsFeedEntry {
@@ -602,7 +623,10 @@ declare module 'orca' {
   interface PluginRequests {
     'hq3d.getSnapshot': { output: Hq3dSnapshot }
     'hq3d.refresh': { output: Hq3dSnapshot }
-    'hq3d.getModelGlb': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string; includeDiagnostics?: boolean }; output: ScultaCompileResult }
+    'hq3d.getModelGlb': {
+      input: { blueprintId?: string; customModelKey?: string; colorHex?: string; includeDiagnostics?: boolean }
+      output: ScultaCompileResult & { chunkRequired?: boolean; totalBytes?: number; chunkSize?: number }
+    }
     'hq3d.getModelBundle': {
       input: {
         specs: Array<{ blueprintId?: string; customModelKey?: string; colorHex?: string }>
@@ -610,9 +634,13 @@ declare module 'orca' {
       }
       output: {
         ok: boolean
-        models: Record<string, ScultaCompileResult>
+        models: Record<string, ScultaCompileResult & { chunkRequired?: boolean; totalBytes?: number; chunkSize?: number }>
         truncated?: boolean
       }
+    }
+    'hq3d.getModelChunk': {
+      input: { sha256: string; offset: number; length?: number }
+      output: { ok: boolean; sha256?: string; offset?: number; totalBytes?: number; dataBase64?: string; eof?: boolean; error?: string }
     }
     'hq3d.getBlueprintSource': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string; presetId?: string }; output: { ok: boolean; code?: string; name?: string; unit?: ScultaUnit; error?: string } }
     'hq3d.compileSculta': { input: { code: string; strict?: boolean; unit?: ScultaUnit; assignTarget?: { kind: 'bot' | 'squad'; id: string }; modelName?: string }; output: ScultaCompileResult & { modelKey?: string } }
@@ -645,6 +673,6 @@ declare module 'orca' {
   }
 
   interface PluginPanelEvents {
-    'hq3d.snapshot': Hq3dSnapshot
+    'hq3d.snapshot': Hq3dSnapshot | SnapshotRefreshNotice
   }
 }

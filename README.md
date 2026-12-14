@@ -2,38 +2,40 @@
 
 ![Cyber HQ 3D · Mecha Command OS](./assets/cover.webp)
 
-Standalone 3D Orca plugin (`v0.2.0`) powered by **`sculta-3d`** (pure-Rust headless 3D CAD WASM engine) and **Three.js Studio PBR**, unifying multi-host Orca fleet telemetry, Rex 1.0.1 War Room control, 3D Knowledge & Capability Orbital Stations (LLM Wiki, Memory, Skills, MCP), and full Orca-kernel Bot & Team management with a full **`Sculta CAD Studio`** workbench.
+Standalone 3D Orca plugin (`v0.3.0` — **GeoFront Ascension**) powered by **`sculta-3d`** (pure-Rust headless 3D CAD WASM engine) and **Three.js Studio PBR**, unifying distinct physical **Squad Hangar Islands**, custom WebGL2 GLSL shaders (AT-Field hex barriers, GeoFront radar sweep, volumetric spotlights & plasma conduits), multi-host Orca fleet telemetry, Rex 1.0.1 War Room control, 3D Knowledge & Capability Orbital Stations (LLM Wiki, Memory, Skills, MCP), and full Orca-kernel Squad & Bot management with **`Sculta CAD Studio`**.
 
 ## Showcase
 
-### Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief
-![Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief](./assets/cover.webp)
+### GeoFront Ascension (Hybrid) - Armored Squad Hangar Islands, AT-Field Shaders & Executive Brief
+![GeoFront Ascension (Hybrid) - Armored Squad Hangar Islands, AT-Field Shaders & Executive Brief](./assets/cover.webp)
 
-### Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges
-![Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges](./assets/screenshot-gundam.webp)
+### Gundam UC Doctrine - Folded Squad Crest Mode, Hangar Formation & Squad Inspector
+![Gundam UC Doctrine - Folded Squad Crest Mode, Hangar Formation & Squad Inspector](./assets/screenshot-gundam.webp)
 
-### Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid
-![Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid](./assets/screenshot-eva.webp)
+### Fleet & Ops Command Matrix - Collapsible Squad Dock Cards & Multi-Host GPU Telemetry
+![Fleet & Ops Command Matrix - Collapsible Squad Dock Cards & Multi-Host GPU Telemetry](./assets/screenshot-eva.webp)
 
-### Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions
-![Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions](./assets/screenshot-rex.webp)
+### Rex 1.0.1 War Room & OSC 7501 Cockpit - Trimmed Streams & Arm Decisions
+![Rex 1.0.1 War Room & OSC 7501 Cockpit - Trimmed Streams & Arm Decisions](./assets/screenshot-rex.webp)
 
-### Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export
-![Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export](./assets/screenshot-forge.webp)
+### Sculta CAD Studio - Watertight GeoFront Squad Beacon (4 FlushContacts, 0 Warnings)
+![Sculta CAD Studio - Watertight GeoFront Squad Beacon (4 FlushContacts, 0 Warnings)](./assets/screenshot-forge.webp)
 
-## Key Capabilities (`v0.2.0`)
+## Key Capabilities (`v0.3.0`)
 
+- **Physical Squad Hangar Islands & Commander Podiums**: Each non-empty Squad occupies an independent angular-partitioned octagonal armored island with a raised gold **Commander Podium** (`leaderBotId`), crescent member bays, floating **`squad-beacon`** crest pylon, per-Squad **Fold Idle / Expand All** flagship crest collapse (`0.32s` cubic ease), and smart FOV-aware camera framing (`focusSquad`).
+- **Custom WebGL2 GLSL Tactical Shaders**:
+  - **Hexagonal AT-Field Barrier Dome**: Stereographic hex lattice with Fresnel edge glow and urgency-driven color interpolation (Cyan -> Amber -> Crimson) for MAGI Core and Squad Islands.
+  - **GeoFront Tactical Radar Floor**: Derivative-aware concentric range rings, 12-spoke compass grid, rotating radar sweep, and instanced under-island energy pools.
+  - **Volumetric Spotlights & Direct Squad-to-Host Conduits**: Additive spotlight cones and high-speed directional plasma pulses aggregating live `(squadId, hostId)` activity with bounded link budgets.
+- **Deterministic Semantic Squad Clustering**: 7-priority reconciliation (`manualBotIds` -> explicit Orca Groups -> `copilot` Command Wing -> Unicode-safe `isCreativeRole()` to `VideoStudio` / `Creative Studio` -> normalized group-prefix token match -> shared multi-bot prefix -> `Operations Reserve`) with v0.2.0 migration, stable `leaderBotId` ranking, and strict `< 200 KiB` panel push + `192 KiB` chunked model transport.
+- **Squad-First 2D Cockpit & Compact Rail**: Shared collapsible **Squad Dock Cards** across **Fleet & Ops**, **Inspector -> Squads**, and **Live Ops HUD** (with inline Squad Broadcast & Assign Bot composers that preserve drafts across background polls), plus a persistent 2-column **Compact Squad Rail** and collision-free label hierarchy for `544×1020` sidebars.
 - **4-View Command Workspace (Sidebar `544×1020` & Wallboard `1920×1080`)**:
-  1. **3D Theater**: Interactive Three.js Studio PBR stage with procedural `PMREMGenerator` (`RoomEnvironment`) IBL lighting, `ACESFilmicToneMapping`, toggleable Sculta CAD crease edges, collapsible **Live Ops & Quick Actions** HUD card (active missions, 1-click Need Me / Rex Blocked actions, Host CPU/GPU/VRAM bars), floating compact camera pill (`All | Mecha | Hosts | Orbit | Tour | Fit | Edges | REC`), and **Contextual Inspector** (Executive Fleet Brief on Core selection).
-  2. **Fleet & Ops**: 2D Tactical Matrix with Squad & Bot cards (2-line active task summaries, progress bars, 1-click `Open in Orca`), Host Carrier CPU/RAM/Disk/GPU/VRAM telemetry, Live Workers, Ops Feed, plus full **Manage Squads & Bots**, **LLM Wiki**, **Memory**, **Skills**, and **MCP** control views.
+  1. **3D Theater**: Interactive Three.js Studio PBR stage with procedural `PMREMGenerator` (`RoomEnvironment`) IBL lighting, `ACESFilmicToneMapping`, toggleable Sculta CAD crease edges, collapsible **Live Ops & Quick Actions** HUD, **Fold Idle / Expand All** controls, floating camera pill (`All | Mecha | Hosts | Orbit | Tour | Fit | Edges | REC`), and **Contextual Inspector**.
+  2. **Fleet & Ops**: Squad-first Command Dock, Attention Desk, Host Carrier CPU/RAM/Disk/GPU/VRAM telemetry, Live Workers, Ops Feed, plus **Manage Squads & Bots**, **LLM Wiki**, **Memory**, **Skills**, and **MCP** control views.
   3. **Rex War Room**: Multi-host Rex 1.0.1 interactive terminal launcher (`+ Term`), trimmed live block previews (`capture --trim`), OSC 7501 status badges, and 2-step armed `[Approve y] / [Deny n] / [Reply]` micro-decisions for `blocked` prompts.
-  4. **Sculta CAD Studio**:
-     - **3-Mode Viewport**: `3D Studio PBR` (IBL + CAD Edges + Wireframe + Turntable + Auto-Frame), `4-View Studio PNG` (`exportViewPngBytes`), and `SVG Blueprint` (`exportSceneSvg` dimensioned 1200×900 orthographic blueprint).
-     - **Craftsmanship Critic & Feature Inspector**: `WT=ok / NM=0 / B=0 / Genus / Volume / Size`, Assembly Contact Graph (`FlushContact`, `NearGap`, `Disjoint`, `Intersecting`), wall thickness & cylindrical bore/boss detection (`session.features`), lint findings, and `sync:` staleness status.
-     - **Copy-on-Write Transactions (`tx`)**: `Checkpoint`, `Undo`, `Rollback`, `Reset`, and `Strict` mode toggle.
-     - **Preset Gallery & Multi-Format Export**: All 13 Fleet Mecha/Carrier/Knowledge blueprints plus classic Sculta industrial showcases (`5-Hole Steel Mounting Flange`, `Helical M12 Hex Bolt`, `Anodized Avionics Enclosure`), unit selector (`m | mm | cm | in`), `.glb`/`.step`/`.3mf`/`.stl`/`.obj`/`.png`/`.svg` exports, 1-click Fleet deploy, and built-in `Sculta-Pipe` language reference (`spec` / `specTopic`).
-- **Craftsmanship-Verified `sculta-3d` Blueprints**: All 13 built-in blueprints and showcase presets are built with `def` macros, `loft`, `revolve`, `bevel`, `shell`, `cut`, `inst`, and `group`, and pass both `eval(..., { strict: true })` (`WT=ok`, `NM=0`, `B=0`) and `lint({ includeRawBox: false })` (`PART_INTERSECTION == 0`, `FLOATING_SHELL == 0`).
-- **Spatial De-Cluttering & Spotlight Tracing**: Curved Squad Hangar Sectors, active-first label & glow hierarchy, aggregated Host Worker Drop Pods (`+N arch` badge), and hover/selection spotlight conduit tracing.
+  4. **Sculta CAD Studio**: `3D Studio PBR`, `4-View Studio PNG`, `SVG Blueprint`, Craftsmanship Critic & Feature Inspector, Copy-on-Write Transactions (`tx`), all 14 fleet blueprints + 3 industrial showcase presets, multi-format export, and built-in `Sculta-Pipe` language reference.
+- **Craftsmanship-Verified `sculta-3d` Blueprints**: All 14 built-in blueprints (including the 14th `squad-beacon` assembly with 4 exact `FlushContact` joints) and 3 showcase presets pass `eval(..., { strict: true })` (`WT=ok`, `NM=0`, `B=0`) and `lint({ includeRawBox: true })`.
 - **Security Hardening**: Zero shell string interpolation (`execFile` argv arrays only), `--` flag-injection guards, canonical `realpath` jails on Bot directories, fail-closed secret redaction (`***REDACTED***`), and loopback CSRF + constant-time `X-HQ-Token` protection on the Fullscreen Command Wall (`:19779`).
 
 ## Installation
@@ -59,6 +61,12 @@ Once enabled, open the **Cyber HQ 3D** panel in the Orca sidebar or launch the F
 - `[?]`: Open Quick-Start Guide & Color Legend
 
 ## Changelog
+
+### v0.3.0 ("GeoFront Ascension")
+- Replaced continuous circular bot placement in `Scene3D` with angular-partitioned **Physical Squad Hangar Islands**, elevated gold **Commander Podiums**, crescent crew bays, floating **`squad-beacon`** pylons (14th Sculta-3D blueprint with 4 exact `FlushContact` joints), per-Squad **Fold Idle / Expand All** crest collapse, and `ResourceScope` lifecycle disposal.
+- Added 3 custom WebGL2/SwiftShader-safe GLSL `ShaderMaterial` pipelines: hexagonal **AT-Field Barrier Domes**, **GeoFront Tactical Radar Floor** + instanced under-island pools, and **Volumetric Squad Spotlights & Direct Squad-to-Host Conduits**.
+- Unified 7-priority deterministic semantic Squad clustering (`manualBotIds`, explicit Orca Groups, `copilot`-only `Command Wing`, Unicode-safe `isCreativeRole()` -> `VideoStudio` / `Creative Studio`, token-bounded group prefixes, multi-bot prefixes, `Operations Reserve`), `enrichSquads()` leader/count derivation, and strict `< 200 KiB` panel snapshots + `192 KiB` chunked model delivery (`hq3d.getModelChunk`).
+- Built shared collapsible **Squad Dock Cards** across **Fleet & Ops**, **Inspector -> Squads**, and **Live Ops HUD**, plus a 2-column **Compact Squad Rail** and non-overlapping label collision solver for `544×1020` sidebars.
 
 ### v0.2.0
 - Fixed Orca sidebar panel GLB loading reliability (pre-warmed Sculta WASM engine, bounded RPC concurrency queue, exponential retry + loopback HTTP fallback, wireframe loading beacon instead of permanent diamond fallbacks).

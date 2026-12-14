@@ -42,8 +42,10 @@ import { ScultaKernel, normalizeScultaUnit, type ScultaExportFormat, type Sculta
 import {
   OrcaKernelService,
   defaultBlueprintForRole,
+  enrichSquads,
   inferBotRole,
-  resolveSquadHex
+  resolveSquadHex,
+  type LocalBotRecord
 } from './orca-kernel.ts'
 import {
   constantTimeTokenEqual,
@@ -91,6 +93,7 @@ import {
 } from './telemetry.ts'
 
 const STORAGE_SQUADS_KEY = 'hq3d.squads.v1'
+const STORAGE_DISBANDED_SQUADS_KEY = 'hq3d.disbandedSquads.v1'
 const STORAGE_THEME_KEY = 'hq3d.themeMode.v1'
 const STORAGE_MODELS_KEY = 'hq3d.customModels.v1'
 const STORAGE_BOT_MODELS_KEY = 'hq3d.botModels.v1'
@@ -100,6 +103,42 @@ const DEFAULT_WIKI_HUB_ID = ''
 const DEFAULT_WALL_PORT = 19779
 const MAX_CUSTOM_MODELS = 32
 const MAX_SSE_CLIENTS = 32
+const PANEL_PUSH_LIMIT = 200 * 1024
+const MODEL_BUNDLE_LIMIT = 192 * 1024
+const MODEL_CHUNK_SIZE = 128 * 1024
+const MAX_CACHED_MODEL_CHUNKS = 64
+
+export function fitsPanelBudget(payload: unknown): boolean {
+  return Buffer.byteLength(JSON.stringify(payload), 'utf8') < PANEL_PUSH_LIMIT
+}
+
+function serializeDurableSquads(squads: TeamSquadConfig[]): string {
+  return JSON.stringify(
+    squads.map((s) => ({
+      id: s.id,
+      name: s.name,
+      color: s.color,
+      colorHex: s.colorHex,
+      blueprintId: s.blueprintId,
+      overrideBlueprint: Boolean(s.overrideBlueprint),
+      customModelKey: s.customModelKey ?? null,
+      botIds: s.botIds,
+      groupDir: s.groupDir ?? null,
+      purpose: s.purpose ?? null,
+      category: s.category ?? null,
+      manualBotIds: s.manualBotIds ?? [],
+      excludedBotIds: s.excludedBotIds ?? []
+    }))
+  )
+}
+
+function stripPrivateSquadFields(squads: TeamSquadConfig[]): TeamSquadConfig[] {
+  return squads.map(({ manualBotIds: _m, excludedBotIds: _e, ...sq }) => sq)
+}
+
+function sanitizeSquadsForStorage(squads: TeamSquadConfig[]): TeamSquadConfig[] {
+  return squads.map(({ workingCount: _w, needsYouCount: _n, leaderBotId: _l, memberCount: _c, ...sq }) => sq)
+}
 
 function parseCookieValue(cookieHeader: string | undefined, name: string): string {
   if (!cookieHeader) return ''
@@ -130,6 +169,18 @@ function isGenericBotTitle(raw: string | null | undefined, botName: string, dirN
   const s = (raw || '').trim().toLowerCase()
   if (!s) return true
   return s === botName.toLowerCase() || s === dirName.toLowerCase()
+}
+
+export function matchesNeedsYouForBot(
+  ny: { botId?: string | null; bot: string },
+  bot: { id: string; name: string },
+  validBotIds: Set<string>,
+  botNameCounts: Map<string, number>
+): boolean {
+  if (ny.botId && validBotIds.has(ny.botId)) {
+    return ny.botId === bot.id
+  }
+  return botNameCounts.get(bot.name) === 1 ? ny.bot === bot.name : false
 }
 
 export function buildPanelPushSnapshot(snap: Hq3dSnapshot): Record<string, unknown> {
@@ -173,7 +224,7 @@ export function buildPanelPushSnapshot(snap: Hq3dSnapshot): Record<string, unkno
     blueprints: [],
     studioPresets: []
   }
-  if (Buffer.byteLength(JSON.stringify(slimPass1), 'utf8') < 220 * 1024) {
+  if (fitsPanelBudget(slimPass1)) {
     return slimPass1
   }
 
@@ -185,7 +236,7 @@ export function buildPanelPushSnapshot(snap: Hq3dSnapshot): Record<string, unkno
     blueprints: [],
     studioPresets: []
   }
-  if (Buffer.byteLength(JSON.stringify(slimPass2), 'utf8') < 220 * 1024) {
+  if (fitsPanelBudget(slimPass2)) {
     return slimPass2
   }
 
@@ -287,6 +338,10 @@ export class CyberHq3dRuntime {
   private prevNeedsYou: NeedsYouItem[] = []
 
   private squads: TeamSquadConfig[] = []
+  private latestGroups: LocalBotRecord[] = []
+  private latestPurposeByBot = new Map<string, string>()
+  private disbandedSquadIds = new Set<string>()
+  private modelGlbChunksBySha = new Map<string, Uint8Array>()
   private themeMode: ThemeDoctrine = 'hybrid'
   private hasPersistedTheme = false
   private customModels = new Map<string, StoredCustomModel>()
@@ -315,14 +370,18 @@ export class CyberHq3dRuntime {
       this.wallToken = this.wallToken || crypto.randomBytes(24).toString('hex')
       return
     }
-    const [rawSquads, rawTheme, rawModels, rawBotModels, rawToken] = await Promise.all([
+    const [rawSquads, rawDisbanded, rawTheme, rawModels, rawBotModels, rawToken] = await Promise.all([
       this.orca.storage.get<TeamSquadConfig[]>(STORAGE_SQUADS_KEY).catch(() => undefined),
+      this.orca.storage.get<string[]>(STORAGE_DISBANDED_SQUADS_KEY).catch(() => undefined),
       this.orca.storage.get<ThemeDoctrine>(STORAGE_THEME_KEY).catch(() => undefined),
       this.orca.storage.get<StoredCustomModel[]>(STORAGE_MODELS_KEY).catch(() => undefined),
       this.orca.storage.get<Record<string, { blueprintId?: BlueprintId; customModelKey?: string | null }>>(STORAGE_BOT_MODELS_KEY).catch(() => undefined),
       this.orca.storage.get<string>(STORAGE_WALL_TOKEN_KEY).catch(() => undefined)
     ])
     if (Array.isArray(rawSquads)) this.squads = rawSquads
+    if (Array.isArray(rawDisbanded)) {
+      this.disbandedSquadIds = new Set(rawDisbanded.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    }
     if (rawTheme === 'hybrid' || rawTheme === 'gundam' || rawTheme === 'eva') {
       this.themeMode = rawTheme
       this.hasPersistedTheme = true
@@ -346,8 +405,13 @@ export class CyberHq3dRuntime {
   }
 
   private async saveSquads(next: TeamSquadConfig[]): Promise<void> {
-    this.squads = next
-    await this.orca?.storage?.set(STORAGE_SQUADS_KEY, next).catch(() => undefined)
+    const clean = sanitizeSquadsForStorage(next)
+    this.squads = clean
+    await this.orca?.storage?.set(STORAGE_SQUADS_KEY, clean).catch(() => undefined)
+  }
+
+  private async saveDisbandedSquads(): Promise<void> {
+    await this.orca?.storage?.set(STORAGE_DISBANDED_SQUADS_KEY, [...this.disbandedSquadIds]).catch(() => undefined)
   }
 
   private async saveCustomModels(): Promise<void> {
@@ -680,10 +744,13 @@ export class CyberHq3dRuntime {
     }
 
     // Build initial Bot nodes
+    const clusteringPurpose = new Map<string, string>()
     let bots: BotNodeInfo[] = [...mergedBotsMap.entries()].map(([name, rec]) => {
       const id = rec.cli?.id || rec.fs?.botId || name
       const dirName = rec.fs?.dirName || rec.cli?.dirName || name
-      const role = inferBotRole(name, rec.cli?.purpose || rec.fs?.purpose || '')
+      const purpose = rec.cli?.purpose || rec.fs?.purpose || ''
+      clusteringPurpose.set(id, purpose)
+      const role = inferBotRole(name, purpose)
       const override = this.botModelOverrides.get(id) || this.botModelOverrides.get(name)
       const blueprintId = override?.blueprintId && isValidBlueprintId(override.blueprintId)
         ? override.blueprintId
@@ -729,8 +796,18 @@ export class CyberHq3dRuntime {
     })
 
     // Seed / synchronize Squads from groups + persisted layout
-    const derivedSquads = this.kernel.deriveInitialSquads(bots, localBotsFs.groups, this.squads, this.themeMode)
-    if (this.squads.length === 0 && derivedSquads.length > 0) {
+    this.latestGroups = localBotsFs.groups
+    this.latestPurposeByBot = clusteringPurpose
+    const prevDurable = serializeDurableSquads(this.squads)
+    const derivedSquads = this.kernel.deriveInitialSquads(
+      bots,
+      localBotsFs.groups,
+      this.squads,
+      this.themeMode,
+      clusteringPurpose,
+      this.disbandedSquadIds
+    )
+    if (derivedSquads.length > 0 && (this.squads.length === 0 || serializeDurableSquads(derivedSquads) !== prevDurable)) {
       await this.saveSquads(derivedSquads)
     } else {
       this.squads = derivedSquads
@@ -930,6 +1007,11 @@ export class CyberHq3dRuntime {
     for (const h of hosts) {
       h.activeWorkers = workers.filter((w) => w.host === h.id && (w.state === 'working' || w.state === 'permission')).length
     }
+    const validBotIds = new Set(bots.map((b) => b.id))
+    const botNameCounts = new Map<string, number>()
+    for (const b of bots) {
+      botNameCounts.set(b.name, (botNameCounts.get(b.name) || 0) + 1)
+    }
     for (const b of bots) {
       const ownWorkers = workers.filter((w) => w.bot === b.name)
       const activeW = ownWorkers.filter((w) => w.state === 'working' || w.state === 'permission')
@@ -997,7 +1079,7 @@ export class CyberHq3dRuntime {
         activeW[0]?.progressPct ??
         (typeof matchedRexWorking?.oscProgress === 'number' ? matchedRexWorking.oscProgress : null)
 
-      const ownNy = needsYou.filter((ny) => ny.bot === b.name)
+      const ownNy = needsYou.filter((ny) => matchesNeedsYouForBot(ny, b, validBotIds, botNameCounts))
       b.needsYouCount = ownNy.length
       b.needsYouSummary = ownNy[0]?.title || null
     }
@@ -1051,6 +1133,10 @@ export class CyberHq3dRuntime {
     const workingBots = bots.filter((b) => b.state === 'working').length
     const failedOrStalled = workers.filter((w) => w.state === 'failed' || w.stalled).length
 
+    const enrichedSquads = enrichSquads(this.squads, bots)
+    this.squads = enrichedSquads
+    const publishedSquads = stripPrivateSquadFields(enrichedSquads)
+
     const snap: Hq3dSnapshot = {
       generatedAt: now,
       controlHostId,
@@ -1058,7 +1144,7 @@ export class CyberHq3dRuntime {
       themeMode: this.themeMode,
       hosts,
       bots,
-      squads: this.squads,
+      squads: publishedSquads,
       workers,
       needsYou,
       opsFeed: this.opsFeed,
@@ -1153,6 +1239,19 @@ export class CyberHq3dRuntime {
     }
   }
 
+  private cacheModelChunk(sha256: string, glb: Uint8Array): void {
+    if (!sha256) return
+    if (this.modelGlbChunksBySha.has(sha256)) {
+      this.modelGlbChunksBySha.delete(sha256)
+    }
+    this.modelGlbChunksBySha.set(sha256, glb)
+    while (this.modelGlbChunksBySha.size > MAX_CACHED_MODEL_CHUNKS) {
+      const oldest = this.modelGlbChunksBySha.keys().next().value
+      if (!oldest) break
+      this.modelGlbChunksBySha.delete(oldest)
+    }
+  }
+
   async handleRpc(method: string, payload: unknown): Promise<unknown> {
     const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
     switch (method) {
@@ -1166,23 +1265,50 @@ export class CyberHq3dRuntime {
           customModelKey: typeof body.customModelKey === 'string' ? body.customModelKey : undefined,
           colorHex: typeof body.colorHex === 'string' ? body.colorHex : undefined
         })
+        this.cacheModelChunk(res.sha256, res.glb)
         const includeDiagnostics = body.includeDiagnostics === true
-        return {
+        const diagFields = includeDiagnostics
+          ? { invariants: res.invariants, diagnostics: res.diagnostics, durationMs: res.durationMs }
+          : {}
+        const fullResponse = {
           ok: true,
           glbBase64: Buffer.from(res.glb).toString('base64'),
           sha256: res.sha256,
           cached: res.cached,
-          ...(includeDiagnostics
-            ? { invariants: res.invariants, diagnostics: res.diagnostics, durationMs: res.durationMs }
-            : {})
+          ...diagFields
         }
+        if (Buffer.byteLength(JSON.stringify(fullResponse), 'utf8') >= MODEL_BUNDLE_LIMIT) {
+          return {
+            ok: true,
+            chunkRequired: true,
+            sha256: res.sha256,
+            totalBytes: res.glb.byteLength,
+            chunkSize: MODEL_CHUNK_SIZE,
+            cached: res.cached,
+            ...diagFields
+          }
+        }
+        return fullResponse
       }
       case 'hq3d.getModelBundle': {
         const specs = Array.isArray(body.specs) ? body.specs.slice(0, 32) : []
         const rawMax = Number(body.maxBytes)
-        const maxBytes = Number.isFinite(rawMax) && rawMax > 0 ? Math.min(760 * 1024, Math.trunc(rawMax)) : 720 * 1024
-        const models: Record<string, { ok: boolean; glbBase64?: string; sha256?: string; cached?: boolean; error?: string }> = {}
-        let totalBytes = 64
+        const maxBytes = Number.isFinite(rawMax) && rawMax > 0
+          ? Math.min(MODEL_BUNDLE_LIMIT, Math.trunc(rawMax))
+          : MODEL_BUNDLE_LIMIT
+        const models: Record<
+          string,
+          {
+            ok: boolean
+            glbBase64?: string
+            sha256?: string
+            cached?: boolean
+            chunkRequired?: boolean
+            totalBytes?: number
+            chunkSize?: number
+            error?: string
+          }
+        > = {}
         let truncated = false
         for (const rawSpec of specs) {
           const s = (rawSpec && typeof rawSpec === 'object' ? rawSpec : {}) as {
@@ -1199,19 +1325,38 @@ export class CyberHq3dRuntime {
           if (Object.hasOwn(models, cacheKey)) continue
           try {
             const res = await this.getModelGlbBytes({ blueprintId, customModelKey, colorHex })
+            this.cacheModelChunk(res.sha256, res.glb)
             const glbBase64 = Buffer.from(res.glb).toString('base64')
-            const entryCost = cacheKey.length + glbBase64.length + (res.sha256?.length || 0) + 64
-            if (Object.keys(models).length > 0 && totalBytes + entryCost > maxBytes) {
-              truncated = true
-              break
-            }
-            totalBytes += entryCost
-            models[cacheKey] = {
+            const entry = {
               ok: true,
               glbBase64,
               sha256: res.sha256,
               cached: res.cached
             }
+            const candidate = {
+              ok: true,
+              models: {
+                ...models,
+                [cacheKey]: entry
+              },
+              truncated: true
+            }
+            if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') >= maxBytes) {
+              if (Object.keys(models).length === 0) {
+                models[cacheKey] = {
+                  ok: true,
+                  chunkRequired: true,
+                  sha256: res.sha256,
+                  totalBytes: res.glb.byteLength,
+                  chunkSize: MODEL_CHUNK_SIZE,
+                  cached: res.cached
+                }
+                continue
+              }
+              truncated = true
+              break
+            }
+            models[cacheKey] = entry
           } catch (err: unknown) {
             models[cacheKey] = {
               ok: false,
@@ -1220,6 +1365,31 @@ export class CyberHq3dRuntime {
           }
         }
         return { ok: true, models, truncated }
+      }
+      case 'hq3d.getModelChunk': {
+        const sha256 = typeof body.sha256 === 'string' ? body.sha256.trim() : ''
+        if (!/^[a-f0-9]{16,128}$/i.test(sha256)) {
+          return { ok: false, error: 'Invalid sha256' }
+        }
+        const buf = this.modelGlbChunksBySha.get(sha256)
+        if (!buf) {
+          return { ok: false, error: 'Model chunk not found or expired' }
+        }
+        const rawOffset = Number(body.offset)
+        const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.min(buf.byteLength, Math.trunc(rawOffset)) : 0
+        const rawLen = Number(body.length)
+        const length = Number.isFinite(rawLen) && rawLen > 0
+          ? Math.min(MODEL_CHUNK_SIZE, Math.trunc(rawLen))
+          : MODEL_CHUNK_SIZE
+        const slice = buf.subarray(offset, Math.min(buf.byteLength, offset + length))
+        return {
+          ok: true,
+          sha256,
+          offset,
+          totalBytes: buf.byteLength,
+          dataBase64: Buffer.from(slice).toString('base64'),
+          eof: offset + slice.byteLength >= buf.byteLength
+        }
       }
       case 'hq3d.getBlueprintSource': {
         const customKey = typeof body.customModelKey === 'string' ? body.customModelKey : ''
@@ -1419,12 +1589,28 @@ export class CyberHq3dRuntime {
         return res
       }
       case 'hq3d.manageSquad': {
-        const res = this.kernel.applySquadMutation(this.squads, body as unknown as ManageSquadInput, this.themeMode)
+        const input = body as unknown as ManageSquadInput
+        const res = this.kernel.applySquadMutation(this.squads, input, this.themeMode, {
+          bots: this.latestSnapshot?.bots,
+          groups: this.latestGroups,
+          purposeByBot: this.latestPurposeByBot
+        })
         if (res.ok) {
+          if (input.action === 'disband' && input.squadId) {
+            this.disbandedSquadIds.add(input.squadId)
+            await this.saveDisbandedSquads()
+          }
           await this.saveSquads(res.squads)
           await this.refreshSnapshot()
+          return {
+            ...res,
+            squads: this.latestSnapshot?.squads || stripPrivateSquadFields(res.squads)
+          }
         }
-        return res
+        return {
+          ...res,
+          squads: stripPrivateSquadFields(res.squads)
+        }
       }
       case 'hq3d.setThemeMode': {
         const nextMode: ThemeDoctrine =
@@ -1727,6 +1913,7 @@ export class CyberHq3dRuntime {
       const postRouteToRpc: Record<string, string> = {
         '/api/refresh': 'hq3d.refresh',
         '/api/models-bundle': 'hq3d.getModelBundle',
+        '/api/models-chunk': 'hq3d.getModelChunk',
         '/api/sculta/source': 'hq3d.getBlueprintSource',
         '/api/sculta/compile': 'hq3d.compileSculta',
         '/api/sculta/export': 'hq3d.exportSculta',
@@ -1789,7 +1976,8 @@ export class CyberHq3dRuntime {
           this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#475569' }).catch(() => null),
           this.getModelGlbBytes({ blueprintId: 'worker-pod', colorHex: '#00ff9d' }).catch(() => null),
           this.getModelGlbBytes({ blueprintId: 'gundam-command', colorHex: '#00f0ff' }).catch(() => null),
-          this.getModelGlbBytes({ blueprintId: 'eva-unit-01', colorHex: '#a77bff' }).catch(() => null)
+          this.getModelGlbBytes({ blueprintId: 'eva-unit-01', colorHex: '#a77bff' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'squad-beacon', colorHex: '#00f0ff' }).catch(() => null)
         ])
       )
       .catch(() => null)
@@ -1828,6 +2016,7 @@ const RPC_METHODS = [
   'hq3d.refresh',
   'hq3d.getModelGlb',
   'hq3d.getModelBundle',
+  'hq3d.getModelChunk',
   'hq3d.getBlueprintSource',
   'hq3d.compileSculta',
   'hq3d.exportSculta',
