@@ -201,16 +201,62 @@ interface StudioSessionRecord {
   unit: ScultaUnit
   lastCode: string
   knownParts: string[]
+  knownInstSets: string[]
   updatedAt: number
+}
+
+function clampRenderSize(raw: number | undefined, min = 256, max = 1024, fallback = 768): number {
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback
 }
 
 function extractAssignedIdentifiers(code: string): Set<string> {
   const names = new Set<string>()
   for (const line of code.split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Za-z][A-Za-z0-9_]*)\s*=/)
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/)
     if (m && m[1]) names.add(m[1])
   }
   return names
+}
+
+function extractInstSetNames(code: string): Set<string> {
+  const sets = new Set<string>()
+  const re = /\binst\s*\(/g
+  let match: RegExpExecArray | null
+  while ((match = re.exec(code)) !== null) {
+    let idx = match.index + match[0].length
+    let depth = 1
+    let inStr: string | null = null
+    const start = idx
+    while (idx < code.length && depth > 0) {
+      const ch = code[idx]
+      if (inStr) {
+        if (ch === '\\') {
+          idx += 2
+          continue
+        }
+        if (ch === inStr) inStr = null
+      } else {
+        if (ch === '"' || ch === "'") inStr = ch
+        else if (ch === '(') depth += 1
+        else if (ch === ')') depth -= 1
+      }
+      idx += 1
+    }
+    const argsStr = code.slice(start, Math.max(start, idx - 1))
+    const nameMatch = argsStr.match(/\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/)
+    if (nameMatch) {
+      const explicit = (nameMatch[1] || nameMatch[2] || '').trim()
+      if (explicit) sets.add(explicit)
+      continue
+    }
+    const protoMatch = argsStr.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\b/)
+    if (protoMatch && protoMatch[1]) {
+      const derived = protoMatch[1].replace(/^_+/, '')
+      if (derived) sets.add(derived)
+    }
+  }
+  return sets
 }
 
 export class ScultaKernel {
@@ -339,10 +385,7 @@ export class ScultaKernel {
         )
       }
       const lintReport = sess.lint({ includeRawBox: true })
-      const glb =
-        scene && partNames.length > 1
-          ? sess.exportSceneBytes('glb')
-          : sess.exportBytes('glb')
+      const glb = scene ? sess.exportSceneBytes('glb') : sess.exportBytes('glb')
       assertValidGlb(glb)
 
       const durationMs = Number((performance.now() - t0).toFixed(2))
@@ -404,40 +447,39 @@ export class ScultaKernel {
         )
       }
       const lintReport = sess.lint({ includeRawBox: true })
-      const multi = partNames.length > 1
       let bytes: Uint8Array
       let mimeType: string
       let ext: string
 
       switch (format) {
         case 'glb':
-          bytes = multi ? sess.exportSceneBytes('glb') : sess.exportBytes('glb')
+          bytes = sess.exportSceneBytes('glb')
           assertValidGlb(bytes)
           mimeType = 'model/gltf-binary'
           ext = 'glb'
           break
         case 'stl':
-          bytes = multi ? sess.exportSceneBytes('stl') : sess.exportBytes('stl')
+          bytes = sess.exportSceneBytes('stl')
           mimeType = 'model/stl'
           ext = 'stl'
           break
         case 'step':
-          bytes = multi ? sess.exportSceneBytes('step') : sess.exportBytes('step')
+          bytes = sess.exportSceneBytes('step')
           mimeType = 'application/step'
           ext = 'step'
           break
         case '3mf':
-          bytes = multi ? sess.exportSceneBytes('3mf') : sess.exportBytes('3mf')
+          bytes = sess.exportSceneBytes('3mf')
           mimeType = 'model/3mf'
           ext = '3mf'
           break
         case 'obj':
-          bytes = multi ? sess.exportSceneBytes('obj') : sess.exportBytes('obj')
+          bytes = sess.exportSceneBytes('obj')
           mimeType = 'text/plain; charset=utf-8'
           ext = 'obj'
           break
         case 'png': {
-          const size = Math.min(1024, Math.max(128, Number(options.size || 768)))
+          const size = clampRenderSize(options.size, 128, 1024, 768)
           const view = normalizeScultaView(options.view)
           bytes = sess.exportViewPngBytes({ scene: true, view: view as RawScultaView, size })
           mimeType = 'image/png'
@@ -445,7 +487,7 @@ export class ScultaKernel {
           break
         }
         case 'svg': {
-          const svgStr = multi ? sess.exportSceneSvg() : new TextDecoder().decode(sess.exportBytes('svg'))
+          const svgStr = sess.exportSceneSvg()
           bytes = new TextEncoder().encode(svgStr)
           mimeType = 'image/svg+xml'
           ext = 'svg'
@@ -493,6 +535,7 @@ export class ScultaKernel {
       unit: 'm',
       lastCode: '',
       knownParts: [],
+      knownInstSets: [],
       updatedAt: Date.now()
     }
     if (this.studioSessions.size >= MAX_STUDIO_SESSIONS) {
@@ -536,7 +579,7 @@ export class ScultaKernel {
 
       let glbBase64: string | undefined
       if (partNames.length > 0) {
-        const glb = partNames.length > 1 ? sess.exportSceneBytes('glb') : sess.exportBytes('glb')
+        const glb = sess.exportSceneBytes('glb')
         assertValidGlb(glb)
         glbBase64 = Buffer.from(glb).toString('base64')
       }
@@ -546,19 +589,24 @@ export class ScultaKernel {
         const pngBytes = sess.exportViewPngBytes({
           scene: true,
           view: normalizeScultaView(opts.view) as RawScultaView,
-          size: Math.min(1024, Math.max(256, Number(opts.size || 768)))
+          size: clampRenderSize(opts.size, 256, 1024, 768)
         })
         pngBase64 = Buffer.from(pngBytes).toString('base64')
       }
 
       let svg: string | undefined
       if (opts.includeSvg && partNames.length > 0) {
-        svg = partNames.length > 1 ? sess.exportSceneSvg() : new TextDecoder().decode(sess.exportBytes('svg'))
+        svg = sess.exportSceneSvg()
       }
 
       let features: ScultaFeaturesResult | null = null
-      const featurePart = opts.part && partMap[opts.part] ? opts.part : sync.last_part || partNames[partNames.length - 1]
-      if (featurePart && partMap[featurePart]) {
+      const featurePart =
+        opts.part && Object.hasOwn(partMap, opts.part)
+          ? opts.part
+          : sync.last_part && Object.hasOwn(partMap, sync.last_part)
+            ? sync.last_part
+            : partNames[partNames.length - 1]
+      if (featurePart && Object.hasOwn(partMap, featurePart)) {
         try {
           features = sess.features(featurePart)
         } catch {
@@ -583,29 +631,44 @@ export class ScultaKernel {
       }
     }
 
+    const evalStudioCode = (rawCode: string, strict: boolean, unit: ScultaUnit, replace?: boolean): void => {
+      const code = normalizeScultaScript(rawCode)
+      rec.unit = unit
+      rec.lastCode = code
+      if (replace) {
+        sess.tx('reset')
+        rec.knownParts = []
+        rec.knownInstSets = []
+      }
+      sess.setUnit(unit as RawScultaUnit)
+
+      const nextAssigned = extractAssignedIdentifiers(code)
+      const nextInstSets = extractInstSetNames(code)
+      const deleteTargets = new Set<string>()
+      for (const p of rec.knownParts) {
+        if (!nextAssigned.has(p)) deleteTargets.add(p)
+      }
+      for (const instName of rec.knownInstSets) {
+        if (!nextInstSets.has(instName) && !nextAssigned.has(instName)) deleteTargets.add(instName)
+      }
+      const staleDeletes = [...deleteTargets].map((name) => `del("${name}")`)
+      const evalScript = staleDeletes.length > 0 ? `${staleDeletes.join('\n')}\n${code}` : code
+      const obs = sess.eval(evalScript, { strict, unit: unit as RawScultaUnit })
+      if (!obs.ok) {
+        throw new Error(obs.text || 'Sculta evaluation failed')
+      }
+      if (Object.keys(obs.parts || {}).length === 0) {
+        throw new Error('Sculta script produced zero solid parts')
+      }
+      rec.knownInstSets = [...nextInstSets]
+    }
+
     try {
       switch (input.action) {
         case 'eval': {
-          const code = normalizeScultaScript(input.code)
           const strict = input.strict !== false
           const unit = normalizeScultaUnit(input.unit || rec.unit)
-          rec.unit = unit
-          rec.lastCode = code
-          sess.setUnit(unit as RawScultaUnit)
-
-          // Remove parts deleted from the edited script within the same transactional eval
-          const nextAssigned = extractAssignedIdentifiers(code)
-          const staleDeletes = rec.knownParts
-            .filter((p) => !nextAssigned.has(p) && !p.includes('_'))
-            .map((p) => `del("${p}")`)
-          const evalScript = staleDeletes.length > 0 ? `${staleDeletes.join('\n')}\n${code}` : code
-          const obs = sess.eval(evalScript, { strict, unit: unit as RawScultaUnit })
-          if (!obs.ok) {
-            throw new Error(obs.text || 'Sculta evaluation failed')
-          }
-          if (Object.keys(obs.parts || {}).length === 0) {
-            throw new Error('Sculta script produced zero solid parts')
-          }
+          evalStudioCode(input.code, strict, unit, input.replace)
           return buildStatePayload({
             unit,
             part: input.part,
@@ -618,19 +681,14 @@ export class ScultaKernel {
         case 'renderPng': {
           const unit = normalizeScultaUnit(input.unit || rec.unit)
           if (input.code && input.code.trim()) {
-            const code = normalizeScultaScript(input.code)
-            rec.unit = unit
-            rec.lastCode = code
-            sess.setUnit(unit as RawScultaUnit)
-            const obs = sess.eval(code, { strict: input.strict !== false, unit: unit as RawScultaUnit })
-            if (!obs.ok) throw new Error(obs.text || 'Sculta evaluation failed')
+            evalStudioCode(input.code, input.strict !== false, unit, input.replace)
           }
           const partNames = Object.keys(sess.inspect().parts || {})
           if (partNames.length === 0) throw new Error('No parts in Studio session to render')
           const pngBytes = sess.exportViewPngBytes({
             scene: true,
             view: normalizeScultaView(input.view) as RawScultaView,
-            size: Math.min(1024, Math.max(256, Number(input.size || 768)))
+            size: clampRenderSize(input.size, 256, 1024, 768)
           })
           return {
             ok: true,
@@ -644,16 +702,11 @@ export class ScultaKernel {
         case 'renderSvg': {
           const unit = normalizeScultaUnit(input.unit || rec.unit)
           if (input.code && input.code.trim()) {
-            const code = normalizeScultaScript(input.code)
-            rec.unit = unit
-            rec.lastCode = code
-            sess.setUnit(unit as RawScultaUnit)
-            const obs = sess.eval(code, { strict: input.strict !== false, unit: unit as RawScultaUnit })
-            if (!obs.ok) throw new Error(obs.text || 'Sculta evaluation failed')
+            evalStudioCode(input.code, input.strict !== false, unit, input.replace)
           }
           const partNames = Object.keys(sess.inspect().parts || {})
           if (partNames.length === 0) throw new Error('No parts in Studio session to export SVG')
-          const svg = partNames.length > 1 ? sess.exportSceneSvg() : new TextDecoder().decode(sess.exportBytes('svg'))
+          const svg = sess.exportSceneSvg()
           return {
             ok: true,
             studioId,
@@ -668,7 +721,7 @@ export class ScultaKernel {
           const partMap = (obs.parts || {}) as Record<string, ScultaPartInvariants>
           const partNames = Object.keys(partMap)
           const targetPart =
-            input.part && partMap[input.part] ? input.part : partNames[partNames.length - 1]
+            input.part && Object.hasOwn(partMap, input.part) ? input.part : partNames[partNames.length - 1]
           if (!targetPart) throw new Error('No compiled parts in Studio session')
           const features = sess.features(targetPart)
           return {
@@ -691,10 +744,20 @@ export class ScultaKernel {
             txMessage = sess.tx('undo')
           } else if (input.txAction === 'reset') {
             txMessage = sess.tx('reset')
+            rec.knownParts = []
+            rec.knownInstSets = []
           } else {
             throw new Error(`Unsupported txAction: ${String((input as { txAction?: unknown }).txAction)}`)
           }
-          return buildStatePayload({ unit: rec.unit, txMessage })
+          return buildStatePayload({
+            unit: rec.unit,
+            part: input.part,
+            includePng: input.includePng,
+            includeSvg: input.includeSvg,
+            view: input.view,
+            size: input.size,
+            txMessage
+          })
         }
         default:
           throw new Error('Unknown studio action')

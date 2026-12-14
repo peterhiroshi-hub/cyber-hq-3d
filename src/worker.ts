@@ -38,7 +38,7 @@ import {
   renderShowcasePresetScript,
   type BlueprintId
 } from './sculta-blueprints.ts'
-import { ScultaKernel, normalizeScultaUnit, type ScultaExportFormat } from './sculta-engine.ts'
+import { ScultaKernel, normalizeScultaUnit, type ScultaExportFormat, type ScultaUnit } from './sculta-engine.ts'
 import {
   OrcaKernelService,
   defaultBlueprintForRole,
@@ -120,7 +120,15 @@ interface StoredCustomModel {
   key: string
   name: string
   code: string
+  unit?: ScultaUnit
+  strict?: boolean
   updatedAt: number
+}
+
+function isCwdPrefix(cwd: string | null | undefined, base: string | null | undefined): boolean {
+  if (!cwd || !base) return false
+  const cleanBase = base.length > 1 && base.endsWith('/') ? base.slice(0, -1) : base
+  return cwd === cleanBase || cwd.startsWith(`${cleanBase}/`)
 }
 
 function resolvePluginRoot(): string {
@@ -342,12 +350,12 @@ export class CyberHq3dRuntime {
       await Promise.all([
         this.cli(['environment', 'list', '--json']),
         this.cli(['host', 'list', '--json']),
-        cfg.controlEnvironment
+        cfg.controlEnvironment && isValidEntityId(cfg.controlEnvironment)
           ? this.cli(['bot', 'list', '--environment', cfg.controlEnvironment, '--json'])
           : this.cli(['bot', 'list', '--json']),
         this.kernel.discoverLocalBotsAndGroups(),
-        this.cli(['worktree', 'ps', '--since', '7d', '--json']),
-        this.cli(['orchestration', 'worker-list', '--json']),
+        this.cli(['worktree', 'ps', '--since', '7d', '--json'], 6000),
+        this.cli(['orchestration', 'worker-list', '--include-remote', '--json'], 5000),
         collectLocalMetrics(),
         cfg.rexIntegration === 'off'
           ? Promise.resolve(null)
@@ -387,8 +395,8 @@ export class CyberHq3dRuntime {
     if (!cfg.controlEnvironment && cliBots.length === 0 && rawEnvs.length > 0) {
       const envProbes = await Promise.all(
         rawEnvs.map(async (env) => {
-          const envName = env.name || env.id || ''
-          if (!envName) return { envName: '', bots: [] as RawBot[] }
+          const envName = (env.name || env.id || '').trim()
+          if (!envName || !isValidEntityId(envName)) return { envName: '', bots: [] as RawBot[] }
           const r = await this.cli(['bot', 'list', '--environment', envName, '--json'])
           const bots = Array.isArray((r as { bots?: unknown })?.bots) ? ((r as { bots: RawBot[] }).bots) : []
           return { envName, bots }
@@ -430,18 +438,19 @@ export class CyberHq3dRuntime {
 
     const rawNeedsYouEntries: Array<{ raw: RawNeedsYouItem; host: HostId; fallbackBot?: string }> = []
 
-    // Poll ALL local bot dispatches & needs-you queues with bounded concurrency
+    // Poll ALL local bot dispatches & needs-you queues with bounded concurrency (deterministic flatten)
     const localBotNames = [...mergedBotsMap.keys()].filter((n) => isValidBotName(n))
-    await mapConcurrentBounded(localBotNames, 6, async (botName) => {
+    const botPollResults = await mapConcurrentBounded(localBotNames, 6, async (botName) => {
       const [workRes, nyRes] = await Promise.all([
         this.cli(['bot', 'work', 'list', '--bot', botName, '--json'], 2500),
         this.cli(['bot', 'item', 'list', '--bot', botName, '--status', 'needs-you', '--json'], 2500)
       ])
+      const dispatches: RawBotDispatch[] = []
       const workItems = Array.isArray((workRes as { items?: unknown })?.items)
         ? ((workRes as { items: Array<Record<string, unknown>> }).items)
         : []
       for (const it of workItems.slice(0, 20)) {
-        ingestDispatch({
+        dispatches.push({
           bot: botName,
           dispatchId: typeof it.dispatchId === 'string' ? it.dispatchId : null,
           workspace: typeof it.workspace === 'string' ? it.workspace : null,
@@ -451,13 +460,19 @@ export class CyberHq3dRuntime {
           startedAt: typeof it.startedAt === 'number' ? it.startedAt : null
         })
       }
+      const nyEntries: Array<{ raw: RawNeedsYouItem; host: HostId; fallbackBot?: string }> = []
       const nyItems = Array.isArray((nyRes as { items?: unknown })?.items)
         ? ((nyRes as { items: RawNeedsYouItem[] }).items)
         : []
       for (const ny of nyItems) {
-        rawNeedsYouEntries.push({ raw: ny, host: controlHostId, fallbackBot: botName })
+        nyEntries.push({ raw: ny, host: controlHostId, fallbackBot: botName })
       }
+      return { dispatches, nyEntries }
     })
+    for (const res of botPollResults) {
+      for (const d of res.dispatches) ingestDispatch(d)
+      for (const ny of res.nyEntries) rawNeedsYouEntries.push(ny)
+    }
 
     // Build Host nodes (local + paired environments + SSH targets + connected clients + Rex hosts)
     const hosts: HostNodeInfo[] = []
@@ -505,14 +520,15 @@ export class CyberHq3dRuntime {
       hubRelays: cfg.hubRelays
     })
 
-    await mapConcurrentBounded(hostDescriptors, 6, async (desc) => {
+    const remoteHostResults = await mapConcurrentBounded(hostDescriptors, 6, async (desc) => {
       const matchedRex = rexHostByLabel.get(desc.rexHostLabel.toLowerCase()) || rexHostByLabel.get(desc.id.toLowerCase()) || null
+      const canQueryEnv = desc.canQueryEnvCli && isValidEntityId(desc.id)
       const [wRes, psRes, relaySnap, sshMetrics, remoteRex] = await Promise.all([
-        desc.canQueryEnvCli
+        canQueryEnv
           ? this.cli(['orchestration', 'worker-list', '--environment', desc.id, '--json'])
           : Promise.resolve(null),
-        desc.canQueryEnvCli
-          ? this.cli(['worktree', 'ps', '--environment', desc.id, '--since', '7d', '--json'])
+        canQueryEnv
+          ? this.cli(['worktree', 'ps', '--environment', desc.id, '--since', '7d', '--json'], 6000)
           : Promise.resolve(null),
         desc.relay ? fetchHubRelaySnapshot(desc.relay.baseUrl, desc.relay.token) : Promise.resolve(null),
         desc.sshTarget ? collectRemoteMetrics(desc.sshTarget) : Promise.resolve(null),
@@ -527,12 +543,8 @@ export class CyberHq3dRuntime {
               rexBin
             })
       ])
-      if (relaySnap?.host?.dispatches) {
-        for (const d of relaySnap.host.dispatches) ingestDispatch(d)
-      }
-      if (relaySnap?.host?.needsYou) {
-        for (const ny of relaySnap.host.needsYou) rawNeedsYouEntries.push({ raw: ny, host: desc.id })
-      }
+      const relayDispatches = relaySnap?.host?.dispatches || []
+      const relayNy = (relaySnap?.host?.needsYou || []).map((ny) => ({ raw: ny, host: desc.id }))
       const workers = Array.isArray((wRes as { workers?: unknown })?.workers)
         ? ((wRes as { workers: RawWorker[] }).workers)
         : []
@@ -559,7 +571,7 @@ export class CyberHq3dRuntime {
             : desc.kind === 'client'
               ? 'Paired Orca Client'
               : 'Paired Compute Host'
-      hosts.push({
+      const hostNode: HostNodeInfo = {
         id: desc.id,
         label: desc.label,
         role: roleLabel,
@@ -577,9 +589,23 @@ export class CyberHq3dRuntime {
               : 'Offline',
         metrics,
         rex: relaySnap?.host?.rex ?? remoteRex
-      })
-      remoteRawWorkers.push({ hostId: desc.id, workers, ps })
+      }
+      return {
+        host: hostNode,
+        workers,
+        ps,
+        hostId: desc.id,
+        relayDispatches,
+        relayNy
+      }
     })
+
+    for (const res of remoteHostResults) {
+      for (const d of res.relayDispatches) ingestDispatch(d)
+      for (const ny of res.relayNy) rawNeedsYouEntries.push(ny)
+      hosts.push(res.host)
+      remoteRawWorkers.push({ hostId: res.hostId, workers: res.workers, ps: res.ps })
+    }
 
     // Build initial Bot nodes
     let bots: BotNodeInfo[] = [...mergedBotsMap.entries()].map(([name, rec]) => {
@@ -661,6 +687,7 @@ export class CyberHq3dRuntime {
     // Build Workers with strict attribution
     const workers: WorkerNodeInfo[] = []
     const allWorktrees: RawWorktreePs[] = []
+    const seenWorkerKeys = new Set<string>()
     const now = Date.now()
     for (const bundle of remoteRawWorkers) {
       const psByWs = new Map<string, RawWorktreePs>()
@@ -688,14 +715,19 @@ export class CyberHq3dRuntime {
         )
         const id = rw.id || rw.dispatchId || `${bundle.hostId}:${wsKey || workers.length}`
         const wsPath = rw.workspacePath || rw.workspace || ps?.path || ''
+        if (rw.workspaceId) seenWorkerKeys.add(`${bundle.hostId}:${rw.workspaceId}`)
+        if (ps?.worktreeId) seenWorkerKeys.add(`${bundle.hostId}:${ps.worktreeId}`)
+        if (wsPath) seenWorkerKeys.add(`${bundle.hostId}:${wsPath}`)
         const matchedRexBlk = rexBlocksBySessionOrPath.find(
           (r) =>
             (rw.sessionId && r.block.sessionId === rw.sessionId) ||
-            (wsPath && r.block.cwd && r.block.cwd.startsWith(wsPath))
+            isCwdPrefix(r.block.cwd, wsPath)
         )?.block
+        const rawTitle = rw.title || ps?.displayName || ps?.title || rw.branch || 'Worker'
+        const rawSessionTitle = psAct?.title || agentRow?.taskTitle || agentRow?.title || ps?.comment || null
         workers.push({
           id,
-          title: rw.title || ps?.displayName || ps?.title || rw.branch || 'Worker',
+          title: redactSecrets(rawTitle),
           host: bundle.hostId,
           bot: attr.botName,
           parentBotWorkspaceId: attr.parentBotWorkspaceId,
@@ -708,11 +740,75 @@ export class CyberHq3dRuntime {
           sessionId: rw.sessionId || agentRow?.orcaSessionId || agentRow?.sessionId || null,
           terminalId: rw.terminalId || rw.terminal || agentRow?.terminalId || null,
           dispatchId: rw.dispatchId || null,
-          sessionTitle: psAct?.title || agentRow?.taskTitle || agentRow?.title || ps?.comment || null,
+          sessionTitle: rawSessionTitle ? redactSecrets(rawSessionTitle) : null,
           activeToolName: psAct?.toolName || agentRow?.toolName || null,
           lastActivityAt,
           progressPct: typeof matchedRexBlk?.oscProgress === 'number' ? matchedRexBlk.oscProgress : null,
           stalled: isWorkerStalled(state, lastActivityAt, now),
+          rexBlockId: matchedRexBlk?.blockId ?? null,
+          rexSessionId: matchedRexBlk?.sessionId ?? null,
+          rexOscState: matchedRexBlk?.oscState ?? null
+        })
+      }
+
+      // Synthesize active Worker Drop Pods from active non-botHome worktree ps rows omitted by worker-list
+      for (const ps of bundle.ps) {
+        if (ps.botHome) continue
+        const wsId = ps.worktreeId || ps.workspaceId || ''
+        const wsPath = ps.path || ''
+        if ((wsId && seenWorkerKeys.has(`${bundle.hostId}:${wsId}`)) || (wsPath && seenWorkerKeys.has(`${bundle.hostId}:${wsPath}`))) {
+          continue
+        }
+        const psAct = extractWorktreeAgentActivity(ps)
+        const psStatus = String(ps.status || '').toLowerCase()
+        if (!psAct.active && !psAct.blocked && psStatus !== 'working' && psStatus !== 'permission' && psStatus !== 'blocked') {
+          continue
+        }
+        const synthRaw: RawWorker = {
+          workspaceId: wsId || undefined,
+          workspacePath: wsPath || undefined,
+          workspace: wsPath || wsId || undefined,
+          bot: ps.bot || undefined,
+          parentWorkspaceId: ps.crossStoreParent?.parent?.workspaceKey || undefined
+        }
+        const attr = attributeWorkerToBot({
+          rawWorker: synthRaw,
+          dispatchesById,
+          dispatchesByWorkspace,
+          botsByName
+        })
+        const botNode = attr.botName ? bots.find((b) => b.name === attr.botName) : undefined
+        const agentRow = ps.agents?.[0]
+        const state: WorkerNodeInfo['state'] = psAct.blocked ? 'permission' : 'working'
+        const matchedRexBlk = rexBlocksBySessionOrPath.find(
+          (r) =>
+            (agentRow?.sessionId && r.block.sessionId === agentRow.sessionId) ||
+            isCwdPrefix(r.block.cwd, wsPath)
+        )?.block
+        if (wsId) seenWorkerKeys.add(`${bundle.hostId}:${wsId}`)
+        if (wsPath) seenWorkerKeys.add(`${bundle.hostId}:${wsPath}`)
+        const rawTitle = ps.displayName || ps.title || ps.branch || wsId || 'Active Worktree'
+        const rawSessionTitle = psAct.title || agentRow?.taskTitle || agentRow?.title || ps.comment || null
+        workers.push({
+          id: `${bundle.hostId}:wt:${wsId || wsPath || workers.length}`,
+          title: redactSecrets(rawTitle),
+          host: bundle.hostId,
+          bot: attr.botName,
+          parentBotWorkspaceId: attr.parentBotWorkspaceId,
+          squadId: botNode?.squadId || 'squad-command',
+          agent: psAct.agent || agentRow?.agent || 'codex',
+          state,
+          branch: ps.branch || null,
+          workspaceId: wsId || null,
+          workspacePath: wsPath,
+          sessionId: agentRow?.orcaSessionId || agentRow?.sessionId || null,
+          terminalId: agentRow?.terminalId || null,
+          dispatchId: null,
+          sessionTitle: rawSessionTitle ? redactSecrets(rawSessionTitle) : null,
+          activeToolName: psAct.toolName || agentRow?.toolName || null,
+          lastActivityAt: psAct.lastActivityAt ?? parseTimestampMs(ps.lastActivityAt),
+          progressPct: typeof matchedRexBlk?.oscProgress === 'number' ? matchedRexBlk.oscProgress : null,
+          stalled: isWorkerStalled(state, psAct.lastActivityAt ?? parseTimestampMs(ps.lastActivityAt), now),
           rexBlockId: matchedRexBlk?.blockId ?? null,
           rexSessionId: matchedRexBlk?.sessionId ?? null,
           rexOscState: matchedRexBlk?.oscState ?? null
@@ -780,19 +876,23 @@ export class CyberHq3dRuntime {
           (p.botHome && (p.displayName === b.name || p.title === b.name)) ||
           (p.path && (p.path.endsWith(botDirSuffix) || p.path.includes(`${botDirSuffix}/`)))
       )
-      const activePsInfo = matchedPs.map((p) => extractWorktreeAgentActivity(p)).find((a) => a.active || a.blocked)
+      const psActs = matchedPs.map((p) => extractWorktreeAgentActivity(p))
+      const activePsInfo = psActs.find((a) => a.active) || psActs.find((a) => a.blocked)
+      const botLower = b.name.toLowerCase()
       const matchedRexWorking = rexBlocksBySessionOrPath.find(
-        (r) =>
-          r.block.oscState === 'working' &&
-          (r.block.matchedBotName === b.name ||
-            (b.workspacePath && r.block.cwd && r.block.cwd.startsWith(b.workspacePath)) ||
-            (r.block.cwd && (r.block.cwd.endsWith(botDirSuffix) || r.block.cwd.includes(`${botDirSuffix}/`))) ||
-            (r.block.sessionLabel && r.block.sessionLabel.toLowerCase().includes(b.name.toLowerCase())))
+        (r) => {
+          if (r.block.oscState !== 'working') return false
+          if (r.block.matchedBotName === b.name) return true
+          if (isCwdPrefix(r.block.cwd, b.workspacePath)) return true
+          if (r.block.cwd && (r.block.cwd.endsWith(botDirSuffix) || r.block.cwd.includes(`${botDirSuffix}/`))) return true
+          const lbl = r.block.sessionLabel ? r.block.sessionLabel.trim().toLowerCase() : ''
+          return lbl === botLower || lbl === `bot:${botLower}`
+        }
       )?.block
       const hostAgentActive = hostAgentsList.find((ha) => {
         const title = String(ha.title || '')
         const st = String(ha.state || '')
-        return isBotTurnActiveState(st) && title.toLowerCase() === b.name.toLowerCase()
+        return isBotTurnActiveState(st) && title.toLowerCase() === botLower
       })
 
       b.activeDispatchCount = Math.max(activeW.length, activeDispatches.length)
@@ -800,7 +900,7 @@ export class CyberHq3dRuntime {
         b.state = 'working'
       }
       b.targetHosts = [...new Set(ownWorkers.map((w) => w.host))]
-      b.activeSessionTitle =
+      const rawSessionTitle =
         activeW[0]?.sessionTitle ||
         activeW[0]?.title ||
         activeDispatches[0]?.title ||
@@ -810,6 +910,7 @@ export class CyberHq3dRuntime {
           ? String((hostAgentActive.task as { title: string }).title)
           : null) ||
         null
+      b.activeSessionTitle = rawSessionTitle ? redactSecrets(rawSessionTitle) : null
       b.activeToolName = activeW[0]?.activeToolName || activePsInfo?.toolName || null
       b.lastActivityAt =
         activeW[0]?.lastActivityAt ||
@@ -920,7 +1021,11 @@ export class CyberHq3dRuntime {
   }> {
     if (input.customModelKey && this.customModels.has(input.customModelKey)) {
       const m = this.customModels.get(input.customModelKey)!
-      const compiled = await this.sculta.compileScriptToGlb(m.code, { strict: true, name: m.key })
+      const compiled = await this.sculta.compileScriptToGlb(m.code, {
+        strict: m.strict !== false,
+        unit: m.unit || 'm',
+        name: m.key
+      })
       return {
         glb: compiled.glb,
         invariants: compiled.invariants,
@@ -969,11 +1074,55 @@ export class CyberHq3dRuntime {
             : {})
         }
       }
+      case 'hq3d.getModelBundle': {
+        const specs = Array.isArray(body.specs) ? body.specs.slice(0, 32) : []
+        const rawMax = Number(body.maxBytes)
+        const maxBytes = Number.isFinite(rawMax) && rawMax > 0 ? Math.min(760 * 1024, Math.trunc(rawMax)) : 720 * 1024
+        const models: Record<string, { ok: boolean; glbBase64?: string; sha256?: string; cached?: boolean; error?: string }> = {}
+        let totalBytes = 64
+        let truncated = false
+        for (const rawSpec of specs) {
+          const s = (rawSpec && typeof rawSpec === 'object' ? rawSpec : {}) as {
+            blueprintId?: unknown
+            customModelKey?: unknown
+            colorHex?: unknown
+          }
+          const customModelKey = typeof s.customModelKey === 'string' && s.customModelKey.trim() ? s.customModelKey.trim() : undefined
+          const blueprintId = typeof s.blueprintId === 'string' && s.blueprintId.trim() ? s.blueprintId.trim() : undefined
+          const colorHex = typeof s.colorHex === 'string' && s.colorHex.trim() ? s.colorHex.trim() : undefined
+          const cacheKey = customModelKey
+            ? `custom:${customModelKey}`
+            : `bp:${blueprintId || 'gundam-command'}:${colorHex || ''}`
+          if (Object.hasOwn(models, cacheKey)) continue
+          try {
+            const res = await this.getModelGlbBytes({ blueprintId, customModelKey, colorHex })
+            const glbBase64 = Buffer.from(res.glb).toString('base64')
+            const entryCost = cacheKey.length + glbBase64.length + (res.sha256?.length || 0) + 64
+            if (Object.keys(models).length > 0 && totalBytes + entryCost > maxBytes) {
+              truncated = true
+              break
+            }
+            totalBytes += entryCost
+            models[cacheKey] = {
+              ok: true,
+              glbBase64,
+              sha256: res.sha256,
+              cached: res.cached
+            }
+          } catch (err: unknown) {
+            models[cacheKey] = {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          }
+        }
+        return { ok: true, models, truncated }
+      }
       case 'hq3d.getBlueprintSource': {
         const customKey = typeof body.customModelKey === 'string' ? body.customModelKey : ''
         if (customKey && this.customModels.has(customKey)) {
           const m = this.customModels.get(customKey)!
-          return { ok: true, code: m.code, name: m.name, unit: 'm' }
+          return { ok: true, code: m.code, name: m.name, unit: m.unit || 'm' }
         }
         const presetId = typeof body.presetId === 'string' ? body.presetId.trim() : ''
         if (presetId) {
@@ -1015,6 +1164,8 @@ export class CyberHq3dRuntime {
               key: modelKey,
               name: sanitizeSingleLineInput(body.modelName, 48) || modelKey,
               code,
+              unit: unit || 'm',
+              strict,
               updatedAt: Date.now()
             })
             while (this.customModels.size > MAX_CUSTOM_MODELS) {
@@ -1472,6 +1623,7 @@ export class CyberHq3dRuntime {
       const body = await readJsonBody(req, maxBytes)
       const postRouteToRpc: Record<string, string> = {
         '/api/refresh': 'hq3d.refresh',
+        '/api/models-bundle': 'hq3d.getModelBundle',
         '/api/sculta/source': 'hq3d.getBlueprintSource',
         '/api/sculta/compile': 'hq3d.compileSculta',
         '/api/sculta/export': 'hq3d.exportSculta',
@@ -1521,13 +1673,17 @@ export class CyberHq3dRuntime {
     await this.loadPersistedState()
     const cfg = await this.readSettings()
     await this.startWallServer(cfg.wallPort)
-    // Pre-warm Sculta WASM engine & core blueprints concurrently with initial fleet telemetry sweep
+    // Pre-warm Sculta WASM engine & primary blueprints concurrently with initial fleet telemetry sweep
     const warmSculta = this.sculta
       .getEngine()
       .then(() =>
         Promise.all([
           this.getModelGlbBytes({ blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' }).catch(() => null),
-          this.getModelGlbBytes({ blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' }).catch(() => null)
+          this.getModelGlbBytes({ blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'host-carrier', colorHex: '#00f0ff' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'worker-pod', colorHex: '#00ff9d' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'gundam-command', colorHex: '#00f0ff' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'eva-unit-01', colorHex: '#a77bff' }).catch(() => null)
         ])
       )
       .catch(() => null)
@@ -1565,6 +1721,7 @@ const RPC_METHODS = [
   'hq3d.getSnapshot',
   'hq3d.refresh',
   'hq3d.getModelGlb',
+  'hq3d.getModelBundle',
   'hq3d.getBlueprintSource',
   'hq3d.compileSculta',
   'hq3d.exportSculta',

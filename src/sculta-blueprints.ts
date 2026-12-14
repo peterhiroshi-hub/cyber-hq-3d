@@ -245,177 +245,218 @@ export function renderBlueprintScript(id: BlueprintId, accentHex?: string | null
   switch (id) {
     case 'gundam-command':
       return `
-def leg_geo(x_sign) = loft([(0.00, [(x_sign*0.22-0.14,-0.16),(x_sign*0.22+0.14,-0.16),(x_sign*0.22+0.12,0.18),(x_sign*0.22-0.12,0.18)]), (0.20, [(x_sign*0.22-0.12,-0.12),(x_sign*0.22+0.12,-0.12),(x_sign*0.22+0.12,0.12),(x_sign*0.22-0.12,0.12)]), (0.74, [(x_sign*0.22-0.15,-0.14),(x_sign*0.22+0.15,-0.14),(x_sign*0.22+0.15,0.14),(x_sign*0.22-0.15,0.14)])])
+def leg_geo(xs) = loft([(0.00, [(xs*0.24-0.14,-0.21),(xs*0.24+0.14,-0.21),(xs*0.24+0.13,0.16),(xs*0.24-0.13,0.16)]), (0.14, [(xs*0.24-0.12,-0.14),(xs*0.24+0.12,-0.14),(xs*0.24+0.12,0.13),(xs*0.24-0.12,0.13)]), (0.48, [(xs*0.24-0.13,-0.15),(xs*0.24+0.13,-0.15),(xs*0.24+0.13,0.13),(xs*0.24-0.13,0.13)]), (0.78, [(xs*0.24-0.15,-0.15),(xs*0.24+0.15,-0.15),(xs*0.24+0.15,0.15),(xs*0.24-0.15,0.15)])])
 
-leg_l = leg_geo(-1) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.91, 0.94, 0.98), metallic=0.35, roughness=0.26)
-leg_r = leg_geo(1) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.91, 0.94, 0.98), metallic=0.35, roughness=0.26)
+leg_l = leg_geo(-1) | add(box(0.18, 0.09, 0.20, at=(-0.24, -0.15, 0.48))) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+leg_r = leg_geo(1) | add(box(0.18, 0.09, 0.20, at=(0.24, -0.15, 0.48))) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
 
-pelvis = loft([(0.74, [(-0.34,-0.16),(0.34,-0.16),(0.34,0.16),(-0.34,0.16)]), (1.00, [(-0.26,-0.14),(0.26,-0.14),(0.26,0.14),(-0.26,0.14)])])
-  | bevel(sharp, 0.015, segs=2)
-  | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.30)
+pelvis = loft([(0.78, [(-0.34,-0.16),(0.34,-0.16),(0.34,0.16),(-0.34,0.16)]), (1.02, [(-0.28,-0.14),(0.28,-0.14),(0.28,0.14),(-0.28,0.14)])])
+  | add(box(0.22, 0.10, 0.20, at=(-0.20, -0.15, 0.90)))
+  | add(box(0.22, 0.10, 0.20, at=(0.20, -0.15, 0.90)))
+  | add(box(0.14, 0.12, 0.22, at=(0.0, -0.16, 0.90)))
+  | bevel(sharp, 0.014, segs=2)
+  | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.28)
 
-torso = loft([(1.00, [(-0.30,-0.16),(0.30,-0.16),(0.30,0.18),(-0.30,0.18)]), (1.44, [(-0.42,-0.22),(0.42,-0.22),(0.42,0.24),(-0.42,0.24)])])
-  | cut(box(0.28, 0.12, 0.16, at=(0, 0.20, 1.28)))
-  | bevel(sharp, 0.016, segs=2)
-  | mat("squad_accent", color=${acc}, metallic=0.60, roughness=0.24)
+torso = loft([(1.02, [(-0.28,-0.16),(0.28,-0.16),(0.28,0.16),(-0.28,0.16)]), (1.48, [(-0.40,-0.22),(0.40,-0.22),(0.40,0.22),(-0.40,0.22)])])
+  | add(box(0.84, 0.32, 0.22, at=(0.0, 0.0, 1.37)))
+  | add(box(0.46, 0.12, 0.32, at=(0.0, 0.18, 1.30)))
+  | cut(box(0.24, 0.09, 0.14, at=(0.0, -0.205, 1.28)))
+  | bevel(sharp, 0.014, segs=2)
+  | mat("squad_accent", color=${acc}, metallic=0.62, roughness=0.24)
 
-psycho_core = box(0.24, 0.06, 0.13, at=(0, 0.17, 1.28))
+psycho_core = box(0.20, 0.055, 0.11, at=(0.0, -0.1875, 1.28))
   | bevel(sharp, 0.008, segs=2)
   | mat("psycho_visor", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.2)
 
-backpack = box(0.46, 0.22, 0.38, at=(0, -0.33, 1.26))
-  | bevel(sharp, 0.015, segs=2)
-  | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.30)
-
-_vernier = revolve([(0.02, 0.0), (0.09, 0.02), (0.06, 0.14), (0.02, 0.14)], segs=18) | smooth(35) | mat("vernier_gold", color=(0.88, 0.72, 0.25), metallic=0.90, roughness=0.20)
-verniers = inst(_vernier, at=[(-0.14, -0.33, 0.93), (0.14, -0.33, 0.93)], group="rx00/thrusters")
-
-_pauldron = extrude2d([(-0.18,-0.18),(0.24,-0.18),(0.30,0.18),(-0.18,0.18)], 0.0, 0.30) | bevel(sharp, 0.014, segs=2) | mat("squad_accent", color=${acc}, metallic=0.60, roughness=0.24)
-pauldrons = inst(_pauldron, at=[(-0.74, 0.0, 1.28), (0.74, 0.0, 1.28)], rot=[(0, 0, 0), (0, 0, 180)], group="rx00/shoulders")
-
-_arm = box(0.18, 0.20, 0.44) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.91, 0.94, 0.98), metallic=0.35, roughness=0.26)
-arms = inst(_arm, at=[(-0.62, 0.0, 1.04), (0.62, 0.0, 1.04)], group="rx00/arms")
-
-neck = cyl(0.09, 0.06, segs=16, z0=1.44) | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.30)
-
-helmet = loft([(1.50, [(-0.16,-0.16),(0.16,-0.16),(0.16,0.16),(-0.16,0.16)]), (1.82, [(-0.14,-0.14),(0.14,-0.14),(0.14,0.14),(-0.14,0.14)])])
-  | cut(box(0.24, 0.12, 0.10, at=(0, 0.14, 1.66)))
-  | bevel(sharp, 0.012, segs=2)
-  | mat("white_armor", color=(0.91, 0.94, 0.98), metallic=0.35, roughness=0.26)
-
-visor = box(0.22, 0.03, 0.08, at=(0, 0.102, 1.66))
-  | mat("psycho_visor", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.3)
-
-vfin = extrude2d([(0,0),(0.52,0.24),(0.48,0.31),(0,0.09),(-0.48,0.31),(-0.52,0.24)], 0.0, 0.04)
-  | rot(90, 0, 0)
-  | move(0, 0.195, 1.74)
-  | bevel(sharp, 0.004)
+collar = box(0.44, 0.24, 0.07, z0=1.48)
+  | bevel(sharp, 0.008, segs=2)
   | mat("gold_vfin", color=(0.96, 0.78, 0.22), metallic=0.90, roughness=0.18)
 
-_funnel = box(0.07, 0.15, 0.56) | bevel(sharp, 0.01, segs=2) | mat("fin_funnels", color=${acc}, metallic=0.68, roughness=0.22, emissive=${emi}, emissive_strength=0.65)
-funnels = inst(_funnel, at=[(-0.88, -0.36, 1.56), (-1.02, -0.40, 1.46), (-1.16, -0.44, 1.36), (0.88, -0.36, 1.56), (1.02, -0.40, 1.46), (1.16, -0.44, 1.36)], group="rx00/funnels")
+_pauldron = box(0.32, 0.34, 0.28) | bevel(sharp, 0.016, segs=2) | mat("squad_accent", color=${acc}, metallic=0.62, roughness=0.24)
+pauldrons = inst(_pauldron, at=[(-0.58, 0.0, 1.40), (0.58, 0.0, 1.40)], group="rx00/shoulders")
+
+_arm = box(0.19, 0.21, 0.50) | bevel(sharp, 0.012, segs=2) | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+arms = inst(_arm, at=[(-0.58, 0.0, 1.01), (0.58, 0.0, 1.01)], group="rx00/arms")
+
+shield = extrude2d([(-0.18,-0.44),(0.18,-0.44),(0.22,0.44),(-0.22,0.44)], -0.045, 0.045)
+  | rot(0, 90, 0)
+  | move(-0.72, -0.02, 1.02)
+  | bevel(sharp, 0.012, segs=2)
+  | mat("squad_accent", color=${acc}, metallic=0.62, roughness=0.24)
+
+backpack = box(0.46, 0.24, 0.34, at=(0.0, 0.36, 1.30))
+  | bevel(sharp, 0.015, segs=2)
+  | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.28)
+
+wing_l = extrude2d([(-0.96,0.32),(-0.23,0.26),(-0.23,0.44),(-1.06,0.58)], 1.24, 1.44)
+  | bevel(sharp, 0.01, segs=2)
+  | mat("fin_funnels", color=${acc}, metallic=0.66, roughness=0.22, emissive=${emi}, emissive_strength=0.45)
+
+wing_r = extrude2d([(0.23,0.26),(0.96,0.32),(1.06,0.58),(0.23,0.44)], 1.24, 1.44)
+  | bevel(sharp, 0.01, segs=2)
+  | mat("fin_funnels", color=${acc}, metallic=0.66, roughness=0.22, emissive=${emi}, emissive_strength=0.45)
+
+_vernier = revolve([(0.02, 0.0), (0.09, 0.02), (0.06, 0.16), (0.02, 0.16)], segs=18) | smooth(35) | mat("gold_vfin", color=(0.94, 0.76, 0.24), metallic=0.90, roughness=0.20)
+verniers = inst(_vernier, at=[(-0.14, 0.36, 0.97), (0.14, 0.36, 0.97)], group="rx00/thrusters")
+
+neck = cyl(0.09, 0.06, segs=16, z0=1.55) | mat("gunmetal_frame", color=(0.20, 0.24, 0.31), metallic=0.84, roughness=0.28)
+
+helmet = loft([(1.61, [(-0.16,-0.16),(0.16,-0.16),(0.16,0.16),(-0.16,0.16)]), (1.92, [(-0.14,-0.14),(0.14,-0.14),(0.14,0.14),(-0.14,0.14)])])
+  | add(box(0.09, 0.24, 0.07, at=(0.0, 0.0, 1.94)))
+  | cut(box(0.22, 0.09, 0.09, at=(0.0, -0.14, 1.76)))
+  | bevel(sharp, 0.012, segs=2)
+  | mat("white_armor", color=(0.92, 0.95, 0.99), metallic=0.35, roughness=0.25)
+
+visor = box(0.20, 0.035, 0.07, at=(0.0, -0.125, 1.76))
+  | mat("psycho_visor", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.3)
+
+vfin = extrude2d([(0,0),(0.54,0.25),(0.50,0.33),(0,0.10),(-0.50,0.33),(-0.54,0.25)], 0.0, 0.04)
+  | rot(90, 0, 0)
+  | move(0, -0.165, 1.84)
+  | bevel(sharp, 0.004)
+  | mat("gold_vfin", color=(0.96, 0.78, 0.22), metallic=0.90, roughness=0.18)
 `.trim()
 
     case 'gundam-assault':
       return `
-def heavy_leg(xs) = loft([(0.00, [(xs*0.24-0.16,-0.18),(xs*0.24+0.16,-0.18),(xs*0.24+0.15,0.20),(xs*0.24-0.15,0.20)]), (0.76, [(xs*0.24-0.15,-0.15),(xs*0.24+0.15,-0.15),(xs*0.24+0.15,0.15),(xs*0.24-0.15,0.15)])])
+def heavy_leg(xs) = loft([(0.00, [(xs*0.24-0.16,-0.21),(xs*0.24+0.16,-0.21),(xs*0.24+0.15,0.18),(xs*0.24-0.15,0.18)]), (0.78, [(xs*0.24-0.15,-0.15),(xs*0.24+0.15,-0.15),(xs*0.24+0.15,0.15),(xs*0.24-0.15,0.15)])])
 
-leg_l = heavy_leg(-1) | bevel(sharp, 0.014, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
-leg_r = heavy_leg(1) | bevel(sharp, 0.014, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
+leg_l = heavy_leg(-1) | add(box(0.20, 0.10, 0.22, at=(-0.24, -0.16, 0.48))) | bevel(sharp, 0.014, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
+leg_r = heavy_leg(1) | add(box(0.20, 0.10, 0.22, at=(0.24, -0.16, 0.48))) | bevel(sharp, 0.014, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
 
-pelvis = box(0.76, 0.38, 0.26, z0=0.76) | bevel(sharp, 0.016, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
+pelvis = box(0.74, 0.36, 0.24, z0=0.78)
+  | add(box(0.24, 0.12, 0.22, at=(-0.21, -0.16, 0.90)))
+  | add(box(0.24, 0.12, 0.22, at=(0.21, -0.16, 0.90)))
+  | bevel(sharp, 0.016, segs=2)
+  | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
 
-chest = loft([(1.02, [(-0.36,-0.20),(0.36,-0.20),(0.36,0.20),(-0.36,0.20)]), (1.50, [(-0.46,-0.24),(0.46,-0.24),(0.46,0.26),(-0.46,0.26)])])
-  | bevel(sharp, 0.018, segs=2)
+chest = loft([(1.02, [(-0.34,-0.18),(0.34,-0.18),(0.34,0.18),(-0.34,0.18)]), (1.50, [(-0.44,-0.24),(0.44,-0.24),(0.44,0.24),(-0.44,0.24)])])
+  | add(box(0.88, 0.34, 0.24, at=(0.0, 0.0, 1.38)))
+  | add(box(0.64, 0.14, 0.36, at=(0.0, 0.20, 1.32)))
+  | bevel(sharp, 0.016, segs=2)
   | mat("assault_armor", color=${acc}, metallic=0.64, roughness=0.26)
 
-_spod = box(0.38, 0.36, 0.32) | bevel(sharp, 0.018, segs=2) | mat("assault_armor", color=${acc}, metallic=0.64, roughness=0.26)
-shoulder_pods = inst(_spod, at=[(-0.66, 0.0, 1.48), (0.66, 0.0, 1.48)], group="fa78/shoulders")
+_spod = box(0.34, 0.36, 0.32) | bevel(sharp, 0.018, segs=2) | mat("assault_armor", color=${acc}, metallic=0.64, roughness=0.26)
+shoulder_pods = inst(_spod, at=[(-0.61, 0.0, 1.42), (0.61, 0.0, 1.42)], group="fa78/shoulders")
 
-_arm = box(0.22, 0.24, 0.44) | bevel(sharp, 0.012, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
-arms = inst(_arm, at=[(-0.64, 0.0, 1.10), (0.64, 0.0, 1.10)], group="fa78/arms")
+_arm = box(0.22, 0.24, 0.50) | bevel(sharp, 0.012, segs=2) | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
+arms = inst(_arm, at=[(-0.61, 0.0, 1.01), (0.61, 0.0, 1.01)], group="fa78/arms")
 
-head = box(0.32, 0.30, 0.30, z0=1.50)
-  | cut(box(0.24, 0.14, 0.12, at=(0, 0.14, 1.65)))
+backpack = box(0.64, 0.22, 0.36, at=(0.0, 0.38, 1.32))
+  | bevel(sharp, 0.016, segs=2)
+  | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
+
+head = box(0.32, 0.30, 0.32, z0=1.50)
+  | cut(box(0.22, 0.11, 0.11, at=(0.0, -0.14, 1.66)))
   | bevel(sharp, 0.014, segs=2)
   | mat("heavy_frame", color=(0.24, 0.28, 0.36), metallic=0.80, roughness=0.30)
 
-visor = box(0.20, 0.03, 0.08, at=(0, 0.125, 1.65))
+visor = box(0.20, 0.035, 0.07, at=(0.0, -0.125, 1.66))
   | mat("beam_glow", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.3)
 
-_cannon = revolve([(0.01,0.0),(0.09,0.0),(0.09,0.58),(0.06,0.62),(0.06,0.92),(0.04,0.92),(0.04,0.62),(0.01,0.62)], segs=20) | rot(-90, 0, 0) | smooth(35) | mat("beam_ordnance", color=(0.78, 0.82, 0.88), metallic=0.90, roughness=0.20)
-cannons = inst(_cannon, at=[(-0.28, -0.34, 1.62), (0.28, -0.34, 1.62)], group="fa78/cannons")
+_cannon = revolve([(0.01,0.0),(0.09,0.0),(0.09,0.58),(0.06,0.62),(0.06,0.92),(0.04,0.92),(0.04,0.62),(0.01,0.62)], segs=20) | rot(90, 0, 0) | smooth(35) | mat("beam_ordnance", color=(0.78, 0.82, 0.88), metallic=0.90, roughness=0.20)
+cannons = inst(_cannon, at=[(-0.27, 0.44, 1.59), (0.27, 0.44, 1.59)], group="fa78/cannons")
 
-shield = extrude2d([(-0.18,-0.52),(0.18,-0.52),(0.24,0.52),(-0.24,0.52)], -0.05, 0.05)
+shield = extrude2d([(-0.18,-0.50),(0.18,-0.50),(0.24,0.50),(-0.24,0.50)], -0.045, 0.045)
   | rot(0, 90, 0)
-  | move(-0.92, 0.10, 1.14)
+  | move(-0.765, -0.02, 1.02)
   | bevel(sharp, 0.012, segs=2)
   | mat("assault_armor", color=${acc}, metallic=0.64, roughness=0.26)
 
-rifle = pipe(0.06, 0.025, 0.82, axis=y, at=(0.64, 0.56, 1.12))
+rifle = cyl(0.055, 0.72, segs=12, z0=0.0)
+  | rot(90, 0, 0)
+  | move(0.61, -0.12, 0.96)
   | bevel(sharp, 0.006, segs=2)
   | mat("beam_ordnance", color=(0.78, 0.82, 0.88), metallic=0.90, roughness=0.20)
 
-muzzle_glow = cyl(0.035, 0.06, axis=y, at=(0.64, 1.00, 1.12))
+muzzle_glow = cyl(0.035, 0.07, segs=12, z0=0.72)
+  | rot(90, 0, 0)
+  | move(0.61, -0.12, 0.96)
   | mat("beam_glow", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.4)
 `.trim()
 
     case 'eva-unit-01':
       return `
-def eva_leg(xs) = loft([(0.00, [(xs*0.18-0.09,-0.11),(xs*0.18+0.09,-0.11),(xs*0.18+0.09,0.12),(xs*0.18-0.09,0.12)]), (0.88, [(xs*0.18-0.11,-0.10),(xs*0.18+0.11,-0.10),(xs*0.18+0.11,0.10),(xs*0.18-0.11,0.10)])])
+def eva_leg(xs) = loft([(0.00, [(xs*0.18-0.09,-0.14),(xs*0.18+0.09,-0.14),(xs*0.18+0.09,0.12),(xs*0.18-0.09,0.12)]), (0.90, [(xs*0.18-0.11,-0.10),(xs*0.18+0.11,-0.10),(xs*0.18+0.11,0.10),(xs*0.18-0.11,0.10)])])
 
-leg_l = eva_leg(-1) | bevel(sharp, 0.01, segs=2) | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
-leg_r = eva_leg(1) | bevel(sharp, 0.01, segs=2) | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
+leg_l = eva_leg(-1) | add(box(0.12, 0.08, 0.20, at=(-0.18, -0.11, 0.56))) | bevel(sharp, 0.01, segs=2) | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
+leg_r = eva_leg(1) | add(box(0.12, 0.08, 0.20, at=(0.18, -0.11, 0.56))) | bevel(sharp, 0.01, segs=2) | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
 
-abdomen = loft([(0.88, [(-0.22,-0.13),(0.22,-0.13),(0.22,0.13),(-0.22,0.13)]), (1.28, [(-0.20,-0.12),(0.20,-0.12),(0.20,0.12),(-0.20,0.12)])])
+abdomen = loft([(0.90, [(-0.22,-0.13),(0.22,-0.13),(0.22,0.13),(-0.22,0.13)]), (1.28, [(-0.21,-0.12),(0.21,-0.12),(0.21,0.12),(-0.21,0.12)])])
   | bevel(sharp, 0.012, segs=2)
   | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
 
-chest = loft([(1.28, [(-0.24,-0.14),(0.24,-0.14),(0.24,0.14),(-0.24,0.14)]), (1.64, [(-0.38,-0.20),(0.38,-0.20),(0.38,0.22),(-0.38,0.22)])])
+chest = loft([(1.28, [(-0.24,-0.14),(0.24,-0.14),(0.24,0.14),(-0.24,0.14)]), (1.66, [(-0.36,-0.20),(0.36,-0.20),(0.36,0.20),(-0.36,0.20)])])
+  | add(box(0.76, 0.28, 0.20, at=(0.0, 0.0, 1.54)))
   | bevel(sharp, 0.014, segs=2)
   | mat("eva_armor", color=${acc}, metallic=0.62, roughness=0.24)
 
-chest_trim = box(0.46, 0.04, 0.07, at=(0, 0.22, 1.50))
+chest_trim = box(0.44, 0.05, 0.07, at=(0.0, -0.225, 1.52))
   | bevel(sharp, 0.006, segs=2)
   | mat("eva_neon", color=(0.64, 1.0, 0.08), metallic=0.20, roughness=0.10, emissive=(0.64, 1.0, 0.08), emissive_strength=2.2)
 
-entry_plug = revolve([(0.01,0.0),(0.09,0.0),(0.10,0.44),(0.06,0.54),(0.01,0.54)], segs=20)
-  | rot(14, 0, 0)
-  | move(0, -0.34, 1.22)
+entry_plug = revolve([(0.01,0.0),(0.10,0.0),(0.11,0.44),(0.07,0.54),(0.01,0.54)], segs=20)
+  | rot(-16, 0, 0)
+  | move(0.0, 0.28, 1.24)
   | smooth(35)
   | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
 
-_arm = box(0.14, 0.15, 0.56) | bevel(sharp, 0.01, segs=2) | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
-arms = inst(_arm, at=[(-0.48, 0.0, 1.24), (0.48, 0.0, 1.24)], group="eva01/arms")
+_pylon = extrude2d([(-0.12,-0.14),(0.12,-0.14),(0.14,0.14),(-0.12,0.14)], 0.0, 0.88) | bevel(sharp, 0.012, segs=2) | mat("eva_armor", color=${acc}, metallic=0.62, roughness=0.24)
+pylons = inst(_pylon, at=[(-0.52, 0.0, 1.44), (0.52, 0.0, 1.44)], rot=[(0, 0, 0), (0, 0, 180)], group="eva01/pylons")
 
-_pylon = extrude2d([(-0.08,-0.14),(0.08,-0.14),(0.14,0.14),(-0.08,0.14)], 0.0, 0.84) | bevel(sharp, 0.012, segs=2) | mat("eva_armor", color=${acc}, metallic=0.62, roughness=0.24)
-pylons = inst(_pylon, at=[(-0.54, 0.0, 1.56), (0.54, 0.0, 1.56)], rot=[(0, 0, 0), (0, 0, 180)], group="eva01/pylons")
+_arm = box(0.14, 0.16, 0.56) | bevel(sharp, 0.01, segs=2) | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
+arms = inst(_arm, at=[(-0.50, 0.0, 1.16), (0.50, 0.0, 1.16)], group="eva01/arms")
 
-_ptrim = box(0.04, 0.05, 0.54) | bevel(sharp, 0.005) | mat("eva_neon", color=(0.64, 1.0, 0.08), metallic=0.20, roughness=0.10, emissive=(0.64, 1.0, 0.08), emissive_strength=2.2)
-pylon_trims = inst(_ptrim, at=[(-0.64, 0.02, 1.96), (0.64, 0.02, 1.96)], group="eva01/trims")
+_ptrim = box(0.04, 0.06, 0.54) | bevel(sharp, 0.005) | mat("eva_neon", color=(0.64, 1.0, 0.08), metallic=0.20, roughness=0.10, emissive=(0.64, 1.0, 0.08), emissive_strength=2.2)
+pylon_trims = inst(_ptrim, at=[(-0.66, 0.0, 1.90), (0.66, 0.0, 1.90)], group="eva01/trims")
 
-head = loft([(1.64, [(-0.12,-0.16),(0.12,-0.16),(0.12,0.18),(-0.12,0.18)]), (1.92, [(-0.11,-0.14),(0.11,-0.14),(0.11,0.16),(-0.11,0.16)])])
+head = loft([(1.66, [(-0.12,-0.16),(0.12,-0.16),(0.12,0.16),(-0.12,0.16)]), (1.94, [(-0.11,-0.14),(0.11,-0.14),(0.11,0.14),(-0.11,0.14)])])
   | bevel(sharp, 0.012, segs=2)
   | mat("eva_obsidian", color=(0.13, 0.11, 0.20), metallic=0.58, roughness=0.28)
 
-horn = extrude2d([(-0.035,0),(0.035,0),(0.018,0.42),(-0.018,0.42)], -0.02, 0.02)
-  | rot(72, 0, 0)
-  | move(0, 0.21, 1.88)
+horn = extrude2d([(-0.035,0),(0.035,0),(0.018,0.40),(-0.018,0.40)], -0.02, 0.02)
+  | rot(112, 0, 0)
+  | move(0.0, -0.06, 1.96)
   | bevel(sharp, 0.004)
   | mat("eva_armor", color=${acc}, metallic=0.62, roughness=0.24)
 
-visor = box(0.20, 0.03, 0.06, at=(0, 0.195, 1.78))
+visor = box(0.18, 0.035, 0.06, at=(0.0, -0.17, 1.80))
   | mat("eva_neon", color=(0.64, 1.0, 0.08), metallic=0.20, roughness=0.10, emissive=(0.64, 1.0, 0.08), emissive_strength=2.2)
 `.trim()
 
     case 'eva-unit-00':
       return `
-def eva0_leg(xs) = loft([(0.00, [(xs*0.18-0.09,-0.10),(xs*0.18+0.09,-0.10),(xs*0.18+0.09,0.12),(xs*0.18-0.09,0.12)]), (0.86, [(xs*0.18-0.11,-0.10),(xs*0.18+0.11,-0.10),(xs*0.18+0.11,0.10),(xs*0.18-0.11,0.10)])])
+def eva0_leg(xs) = loft([(0.00, [(xs*0.18-0.09,-0.13),(xs*0.18+0.09,-0.13),(xs*0.18+0.09,0.12),(xs*0.18-0.09,0.12)]), (0.88, [(xs*0.18-0.11,-0.10),(xs*0.18+0.11,-0.10),(xs*0.18+0.11,0.10),(xs*0.18-0.11,0.10)])])
 
 leg_l = eva0_leg(-1) | bevel(sharp, 0.01, segs=2) | mat("eva00_frame", color=(0.18, 0.20, 0.25), metallic=0.64, roughness=0.32)
 leg_r = eva0_leg(1) | bevel(sharp, 0.01, segs=2) | mat("eva00_frame", color=(0.18, 0.20, 0.25), metallic=0.64, roughness=0.32)
 
-torso = loft([(0.86, [(-0.22,-0.13),(0.22,-0.13),(0.22,0.13),(-0.22,0.13)]), (1.58, [(-0.34,-0.19),(0.34,-0.19),(0.34,0.20),(-0.34,0.20)])])
+torso = loft([(0.88, [(-0.22,-0.13),(0.22,-0.13),(0.22,0.13),(-0.22,0.13)]), (1.58, [(-0.34,-0.18),(0.34,-0.18),(0.34,0.18),(-0.34,0.18)])])
+  | add(box(0.72, 0.28, 0.18, at=(0.0, 0.0, 1.48)))
   | bevel(sharp, 0.014, segs=2)
   | mat("eva00_armor", color=${acc}, metallic=0.56, roughness=0.24)
 
-entry_plug = revolve([(0.01,0.0),(0.09,0.0),(0.09,0.42),(0.05,0.50),(0.01,0.50)], segs=20)
-  | rot(14, 0, 0)
-  | move(0, -0.34, 1.18)
+entry_plug = revolve([(0.01,0.0),(0.09,0.0),(0.10,0.42),(0.06,0.50),(0.01,0.50)], segs=20)
+  | rot(-16, 0, 0)
+  | move(0.0, 0.27, 1.18)
   | smooth(35)
   | mat("eva00_frame", color=(0.18, 0.20, 0.25), metallic=0.64, roughness=0.32)
 
-_arm = box(0.14, 0.15, 0.52) | bevel(sharp, 0.01, segs=2) | mat("eva00_frame", color=(0.18, 0.20, 0.25), metallic=0.64, roughness=0.32)
-arms = inst(_arm, at=[(-0.44, 0.0, 1.24), (0.44, 0.0, 1.24)], group="eva00/arms")
-
-left_pylon = extrude2d([(-0.08,-0.14),(0.08,-0.14),(0.14,0.14),(-0.08,0.14)], 0.0, 0.72)
-  | move(-0.50, 0.0, 1.52)
+left_pylon = extrude2d([(-0.11,-0.14),(0.11,-0.14),(0.11,0.14),(-0.11,0.14)], 0.0, 0.78)
+  | move(-0.47, 0.0, 1.38)
   | bevel(sharp, 0.012, segs=2)
   | mat("eva00_armor", color=${acc}, metallic=0.56, roughness=0.24)
 
+right_cap = box(0.18, 0.26, 0.22, at=(0.45, 0.0, 1.50))
+  | bevel(sharp, 0.012, segs=2)
+  | mat("eva00_frame", color=(0.18, 0.20, 0.25), metallic=0.64, roughness=0.32)
+
+_arm = box(0.14, 0.16, 0.54) | bevel(sharp, 0.01, segs=2) | mat("eva00_frame", color=(0.18, 0.20, 0.25), metallic=0.64, roughness=0.32)
+arms = inst(_arm, at=[(-0.46, 0.0, 1.11), (0.45, 0.0, 1.12)], group="eva00/arms")
+
 recon_dish = revolve([(0.01,0.0),(0.24,0.08),(0.24,0.12),(0.06,0.14),(0.01,0.14)], segs=24)
-  | rot(70, 0, 0)
-  | move(0.60, 0.08, 1.76)
+  | rot(-70, 0, 0)
+  | move(0.45, -0.02, 1.82)
   | smooth(35)
   | mat("eva00_armor", color=${acc}, metallic=0.56, roughness=0.24)
 
@@ -423,7 +464,7 @@ dome_head = revolve([(0.01, 1.58), (0.18, 1.60), (0.21, 1.72), (0.17, 1.84), (0.
   | smooth(35)
   | mat("eva00_armor", color=${acc}, metallic=0.56, roughness=0.24)
 
-cyclops_eye = cyl(0.09, 0.05, axis=y, at=(0, 0.245, 1.73))
+cyclops_eye = cyl(0.09, 0.06, axis=y, at=(0.0, -0.255, 1.73))
   | bevel(top_rim, 0.012, segs=2)
   | mat("cyclops_eye", color=${acc}, metallic=0.25, roughness=0.10, emissive=${emi}, emissive_strength=2.5)
 `.trim()
@@ -439,53 +480,57 @@ fuselage = loft([(0.72, [(-0.34,-0.20),(0.34,-0.20),(0.34,0.20),(-0.34,0.20)]), 
   | bevel(sharp, 0.016, segs=2)
   | mat("awacs_hull", color=(0.24, 0.30, 0.40), metallic=0.76, roughness=0.28)
 
-_nacelle = revolve([(0.01,0.0),(0.13,0.02),(0.14,0.36),(0.09,0.44),(0.01,0.44)], segs=20) | rot(90, 0, 0) | smooth(35) | mat("awacs_hull", color=(0.24, 0.30, 0.40), metallic=0.76, roughness=0.28)
-nacelles = inst(_nacelle, at=[(-0.32, -0.25, 0.96), (0.32, -0.25, 0.96)], group="ewac/nacelles")
+_nacelle = revolve([(0.01,0.0),(0.13,0.02),(0.14,0.36),(0.09,0.44),(0.01,0.44)], segs=20) | rot(-90, 0, 0) | smooth(35) | mat("awacs_hull", color=(0.24, 0.30, 0.40), metallic=0.76, roughness=0.28)
+nacelles = inst(_nacelle, at=[(-0.32, 0.24, 0.96), (0.32, 0.24, 0.96)], group="ewac/nacelles")
 
-wing_l = extrude2d([(-0.38,-0.14),(-1.32,-0.40),(-1.26,-0.08),(-0.38,0.12)], 1.18, 1.26)
+wing_l = extrude2d([(-1.26,0.08),(-0.38,-0.12),(-0.38,0.14),(-1.32,0.40)], 1.18, 1.26)
   | bevel(sharp, 0.008, segs=2)
   | mat("awacs_accent", color=${acc}, metallic=0.60, roughness=0.24)
-wing_r = extrude2d([(0.38,-0.14),(1.32,-0.40),(1.26,-0.08),(0.38,0.12)], 1.18, 1.26)
+wing_r = extrude2d([(0.38,-0.12),(1.26,0.08),(1.32,0.40),(0.38,0.14)], 1.18, 1.26)
   | bevel(sharp, 0.008, segs=2)
   | mat("awacs_accent", color=${acc}, metallic=0.60, roughness=0.24)
 
-head = box(0.30, 0.28, 0.28, z0=1.36)
+head = box(0.30, 0.24, 0.28, z0=1.36)
   | bevel(sharp, 0.014, segs=2)
   | mat("awacs_hull", color=(0.24, 0.30, 0.40), metallic=0.76, roughness=0.28)
 
-visor = box(0.22, 0.04, 0.09, at=(0, 0.16, 1.50))
+visor = box(0.22, 0.04, 0.09, at=(0, -0.14, 1.50))
   | mat("awacs_radar", color=${acc}, metallic=0.25, roughness=0.10, emissive=${emi}, emissive_strength=2.2)
 
-mast = cyl(0.08, 0.34, segs=16, at=(0, -0.26, 1.53))
+mast = cyl(0.08, 0.34, segs=16, z0=1.36)
+  | move(0, 0.21, 0)
   | mat("awacs_hull", color=(0.24, 0.30, 0.40), metallic=0.76, roughness=0.28)
 
 radome = cyl(0.64, 0.14, segs=6, z0=1.70)
-  | move(0, -0.26, 0)
+  | move(0, 0.21, 0)
   | bevel(outer_rim, 0.025, segs=2)
   | mat("awacs_accent", color=${acc}, metallic=0.60, roughness=0.24)
 
-radome_ring = torus(0.70, 0.035, at=(0, -0.26, 1.77))
+radome_ring = torus(0.70, 0.035, at=(0, 0.21, 1.77))
   | mat("awacs_radar", color=${acc}, metallic=0.25, roughness=0.10, emissive=${emi}, emissive_strength=2.2)
 `.trim()
 
     case 'nerv-magi-core':
       return `
-dais = cyl(2.65, 0.30, segs=8, z0=0.0)
-  | add(cyl(2.05, 0.22, segs=8, z0=0.30))
+dais = cyl(2.65, 0.24, segs=8, z0=0.0)
+  | add(cyl(2.10, 0.22, segs=8, z0=0.24))
   | bevel(outer_rim, 0.035, segs=2)
-  | mat("dogma_dais", color=(0.12, 0.15, 0.22), metallic=0.80, roughness=0.26)
+  | mat("dogma_dais", color=(0.14, 0.17, 0.25), metallic=0.82, roughness=0.26)
 
-pyramid = loft([(0.52, [(-0.30,-0.30),(0.30,-0.30),(0.30,0.30),(-0.30,0.30)]), (2.38, [(-1.28,-1.28),(1.28,-1.28),(1.28,1.28),(-1.28,1.28)])])
-  | bevel(sharp, 0.03, segs=2)
-  | mat("nerv_pyramid", color=(0.18, 0.22, 0.30), metallic=0.72, roughness=0.25)
+central_core = revolve([(0.01,0.46),(0.52,0.46),(0.38,1.02),(0.58,1.38),(0.36,1.76),(0.50,2.14),(0.01,2.22)], segs=12)
+  | bevel(sharp, 0.02, segs=2)
+  | mat("magi_core_crystal", color=${acc}, metallic=0.72, roughness=0.12, emissive=${emi}, emissive_strength=1.4)
 
-_magi = box(0.62, 0.26, 1.52) | bevel(sharp, 0.022, segs=2) | mat("magi_monolith", color=(0.24, 0.28, 0.36), metallic=0.85, roughness=0.20)
-magi_triad = inst(_magi, at=[(0, 1.62, 1.28), (-1.40, -0.81, 1.28), (1.40, -0.81, 1.28)], rot=[(0, 0, 0), (0, 0, 120), (0, 0, -120)], group="core/magi")
+core_rings = torus(0.84, 0.055, at=(0, 0, 1.38))
+  | mat("magi_amber", color=${acc}, metallic=0.30, roughness=0.12, emissive=${emi}, emissive_strength=2.4)
 
-_mglyph = box(0.42, 0.05, 0.16) | bevel(sharp, 0.008) | mat("magi_amber", color=${acc}, metallic=0.30, roughness=0.12, emissive=${emi}, emissive_strength=2.5)
-magi_glyphs = inst(_mglyph, at=[(0, 1.775, 1.76), (-1.535, -0.888, 1.76), (1.535, -0.888, 1.76)], rot=[(0, 0, 0), (0, 0, 120), (0, 0, -120)], group="core/glyphs")
+_magi = loft([(0.46, [(-0.48,-0.24),(0.48,-0.24),(0.48,0.22),(-0.48,0.22)]), (1.92, [(-0.34,-0.12),(0.34,-0.12),(0.34,0.22),(-0.34,0.22)]), (2.34, [(-0.22,-0.04),(0.22,-0.04),(0.22,0.22),(-0.22,0.22)])]) | bevel(sharp, 0.024, segs=2) | mat("magi_monolith", color=(0.24, 0.29, 0.38), metallic=0.86, roughness=0.20)
+magi_triad = inst(_magi, at=[(0.0, 1.48, 0.0), (-1.28, -0.74, 0.0), (1.28, -0.74, 0.0)], rot=[(0, 0, 0), (0, 0, 120), (0, 0, -120)], group="core/magi")
 
-dais_ring = torus(2.35, 0.045, at=(0, 0, 0.345))
+_mglyph = box(0.46, 0.06, 0.20) | bevel(sharp, 0.008) | mat("magi_amber", color=${acc}, metallic=0.30, roughness=0.12, emissive=${emi}, emissive_strength=2.5)
+magi_glyphs = inst(_mglyph, at=[(0.0, 1.73, 1.62), (-1.50, -0.865, 1.62), (1.50, -0.865, 1.62)], rot=[(0, 0, 0), (0, 0, 120), (0, 0, -120)], group="core/glyphs")
+
+dais_ring = torus(2.38, 0.045, at=(0.0, 0.0, 0.285))
   | mat("magi_amber", color=${acc}, metallic=0.30, roughness=0.12, emissive=${emi}, emissive_strength=2.2)
 `.trim()
 
@@ -513,22 +558,25 @@ ring_outer = torus(1.90, 0.03)
 
     case 'host-carrier':
       return `
-hull = box(2.70, 1.66, 0.80, z0=0.0)
-  | add(box(2.00, 1.18, 0.34, z0=0.80))
-  | cut(box(1.50, 0.50, 0.24, at=(0, 0.68, 0.56)))
-  | bevel(sharp, 0.035, segs=2)
-  | mat("carrier_hull", color=(0.16, 0.22, 0.30), metallic=0.82, roughness=0.28)
+hull = loft([(0.0, [(-1.22,0.88),(1.22,0.88),(0.92,-0.96),(-0.92,-0.96)]), (0.64, [(-1.38,0.92),(1.38,0.92),(0.82,-0.98),(-0.82,-0.98)]), (0.98, [(-1.05,0.74),(1.05,0.74),(0.64,-0.72),(-0.64,-0.72)])])
+  | cut(box(1.16, 0.50, 0.28, at=(0, -0.78, 0.52)))
+  | bevel(sharp, 0.03, segs=2)
+  | mat("carrier_hull", color=(0.17, 0.23, 0.32), metallic=0.84, roughness=0.26)
 
-_fin = box(0.09, 0.62, 0.44) | bevel(sharp, 0.012, segs=2) | mat("gpu_fins", color=(0.36, 0.42, 0.52), metallic=0.90, roughness=0.20)
-heatsinks = inst(_fin, at=[(-0.84 + i * 0.21, 0.24, 1.36) for i in range(9)], group="carrier/heatsinks")
+bridge_tower = loft([(0.98, [(-0.52,0.16),(0.52,0.16),(0.44,0.52),(-0.44,0.52)]), (1.42, [(-0.40,0.22),(0.40,0.22),(0.34,0.48),(-0.34,0.48)])])
+  | bevel(sharp, 0.02, segs=2)
+  | mat("carrier_hull", color=(0.17, 0.23, 0.32), metallic=0.84, roughness=0.26)
+
+_fin = box(0.09, 0.58, 0.40) | bevel(sharp, 0.012, segs=2) | mat("gpu_fins", color=(0.38, 0.45, 0.56), metallic=0.90, roughness=0.20)
+heatsinks = inst(_fin, at=[(-0.80 + i * 0.20, -0.22, 1.18) for i in range(9)], group="carrier/heatsinks")
 
 _reactor = revolve([(0.01,0.0),(0.30,0.0),(0.32,0.18),(0.24,0.68),(0.28,0.82),(0.01,0.82)], segs=24) | smooth(35) | mat("reactor_stack", color=(0.24, 0.29, 0.38), metallic=0.86, roughness=0.22)
-reactors = inst(_reactor, at=[(-0.82, -0.58, 1.14), (0.82, -0.58, 1.14)], group="carrier/reactors")
+reactors = inst(_reactor, at=[(-0.78, 0.52, 0.98), (0.78, 0.52, 0.98)], group="carrier/reactors")
 
 _rglow = torus(0.30, 0.04) | mat("carrier_beacon", color=${acc}, metallic=0.25, roughness=0.10, emissive=${emi}, emissive_strength=2.2)
-reactor_rings = inst(_rglow, at=[(-0.82, -0.58, 2.01), (0.82, -0.58, 2.01)], group="carrier/beacons")
+reactor_rings = inst(_rglow, at=[(-0.78, 0.52, 1.84), (0.78, 0.52, 1.84)], group="carrier/beacons")
 
-deck_beacon = box(2.40, 0.06, 0.09, at=(0, 0.86, 0.40))
+deck_beacon = box(1.20, 0.08, 0.07, at=(0.0, -0.62, 1.015))
   | bevel(sharp, 0.01)
   | mat("carrier_beacon", color=${acc}, metallic=0.25, roughness=0.10, emissive=${emi}, emissive_strength=2.2)
 `.trim()
@@ -545,7 +593,7 @@ fins = inst(_fin, at=[(0, 0.49, 0.34), (-0.42, -0.24, 0.34), (0.42, -0.24, 0.34)
 belt = torus(0.505, 0.035, at=(0, 0, 0.72))
   | mat("pod_eye", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.3)
 
-eye = cyl(0.11, 0.06, axis=y, at=(0, 0.475, 0.98))
+eye = cyl(0.11, 0.06, axis=y, at=(0, -0.475, 0.98))
   | bevel(top_rim, 0.015, segs=2)
   | mat("pod_eye", color=${acc}, metallic=0.20, roughness=0.10, emissive=${emi}, emissive_strength=2.4)
 `.trim()
@@ -582,14 +630,14 @@ core = sphere(0.32, at=(0, 0, 0.62))
       return `
 body = extrude2d([(-0.54,-0.17),(0.54,-0.17),(0.54,0.17),(-0.54,0.17)], 0.22, 1.48)
   | add(box(1.18, 0.38, 0.24, at=(0, 0, 1.44)))
-  | cut(box(0.74, 0.08, 0.48, at=(0, 0.16, 0.88)))
+  | cut(box(0.74, 0.08, 0.48, at=(0, -0.16, 0.88)))
   | bevel(sharp, 0.012, segs=2)
   | mat("cartridge_body", color=${acc}, metallic=0.68, roughness=0.24)
 
 _pin = box(0.09, 0.18, 0.22) | bevel(sharp, 0.008) | mat("gold_pins", color=(0.96, 0.78, 0.22), metallic=0.94, roughness=0.16)
 pins = inst(_pin, at=[(-0.36 + i * 0.18, 0, 0.11) for i in range(5)], group="cartridge/pins")
 
-badge = box(0.68, 0.04, 0.42, at=(0, 0.14, 0.88))
+badge = box(0.68, 0.04, 0.42, at=(0, -0.14, 0.88))
   | bevel(sharp, 0.006)
   | mat("skill_label", color=(0.12, 0.16, 0.22), metallic=0.50, roughness=0.28, emissive=${emi}, emissive_strength=1.0)
 `.trim()

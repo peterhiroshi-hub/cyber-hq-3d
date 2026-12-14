@@ -18,6 +18,7 @@ if (urlParams.has('token')) {
 
 const ROUTE_MAP = {
   'hq3d.refresh': '/api/refresh',
+  'hq3d.getModelBundle': '/api/models-bundle',
   'hq3d.getBlueprintSource': '/api/sculta/source',
   'hq3d.compileSculta': '/api/sculta/compile',
   'hq3d.exportSculta': '/api/sculta/export',
@@ -163,17 +164,34 @@ function setActiveView(view) {
 function setDrawerCollapsed(collapsed) {
   drawerEl.classList.toggle('collapsed', collapsed)
   document.getElementById('btn-toggle-drawer').classList.toggle('active', !collapsed)
+  if (!collapsed && window.innerWidth <= 780) {
+    const hud = document.getElementById('live-ops-hud')
+    if (hud && !hud.classList.contains('collapsed')) {
+      hud.classList.add('collapsed')
+      const caret = document.getElementById('live-ops-caret')
+      if (caret) caret.textContent = '+'
+    }
+  }
   setTimeout(() => scene.handleResize(), 180)
 }
 
-// In narrow Orca sidebars (<= 760px), start with Inspector collapsed so 3D Theater breathes
-if (window.innerWidth <= 760) {
+// In narrow Orca sidebars (<= 780px), start with Inspector collapsed so 3D Theater breathes
+if (window.innerWidth <= 780) {
   setDrawerCollapsed(true)
 }
 
 const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, () => refreshNow(), {
   onOpenView: (v) => setActiveView(v),
-  onOpenIntent: () => openIntentModal()
+  onOpenIntent: () => openIntentModal(),
+  onInspectEntity: (pick) => {
+    if (!pick) return
+    const label = `${String(pick.kind || 'NODE').toUpperCase()} · ${pick.botName || pick.label || pick.id}`
+    document.getElementById('selected-label').textContent = label
+    if (drawerEl.classList.contains('collapsed')) {
+      setDrawerCollapsed(false)
+    }
+    drawer.selectEntity(pick)
+  }
 })
 drawer.bindViewContainers({
   fleetEl: fleetViewBody,
@@ -219,9 +237,9 @@ function applySnapshot(rawSnap) {
 
   // Guard against transient stale-poll flicker during rapid doctrine switching
   if (themeLock) {
-    if (Date.now() < themeLock.until && snap.themeMode !== themeLock.mode) {
+    if (Date.now() < themeLock.until) {
       snap.themeMode = themeLock.mode
-    } else if (snap.themeMode === themeLock.mode || Date.now() >= themeLock.until) {
+    } else {
       themeLock = null
     }
   }
@@ -398,14 +416,14 @@ async function refreshNow() {
 function switchThemeDoctrine(next) {
   if (!next) return
   const seq = ++themeSeq
-  themeLock = { seq, mode: next, until: Date.now() + 3500 }
+  themeLock = { seq, mode: next, until: Date.now() + 4500 }
   if (latestSnap) latestSnap.themeMode = next
   applyThemeVisuals(next)
   scene.applyDoctrine(next)
   runUiAction(async () => {
     await apiRequest('hq3d.setThemeMode', { themeMode: next })
     if (seq === themeSeq) {
-      await refreshNow()
+      themeLock = null
     }
   })
 }
@@ -436,11 +454,15 @@ document.getElementById('attn-needme').addEventListener('click', () => {
   })
 })
 
-// Wire Live Ops HUD Collapse
+// Wire Live Ops HUD Collapse (mutual auto-collapse vs Inspector on <= 780px)
 document.getElementById('live-ops-toggle').addEventListener('click', () => {
   const hud = document.getElementById('live-ops-hud')
+  const willExpand = hud.classList.contains('collapsed')
   hud.classList.toggle('collapsed')
   document.getElementById('live-ops-caret').textContent = hud.classList.contains('collapsed') ? '+' : '−'
+  if (willExpand && window.innerWidth <= 780 && !drawerEl.classList.contains('collapsed')) {
+    setDrawerCollapsed(true)
+  }
 })
 
 // Wire HUD Controls
@@ -578,11 +600,84 @@ window.addEventListener('keydown', (e) => {
   }
 })
 
-// Boot live subscription
-;(async () => {
+let activeEventSource = null
+window.addEventListener('pagehide', () => {
   try {
-    const snap = await apiRequest('hq3d.getSnapshot', {})
-    applySnapshot(snap)
+    scene?.dispose?.()
+  } catch {
+    // ignore
+  }
+  try {
+    drawer?.studioState?.preview?.dispose?.()
+    if (drawer?.studioState) drawer.studioState.preview = null
+  } catch {
+    // ignore
+  }
+  try {
+    activeEventSource?.close?.()
+    activeEventSource = null
+  } catch {
+    // ignore
+  }
+})
+
+function collectBundleSpecsFromSnap(snap) {
+  const specs = [
+    { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
+    { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
+    { blueprintId: 'wiki-spire', colorHex: '#38bdf8' },
+    { blueprintId: 'memory-cube', colorHex: '#a77bff' },
+    { blueprintId: 'skill-cartridge', colorHex: '#10b981' },
+    { blueprintId: 'mcp-pylon', colorHex: '#f59e0b' }
+  ]
+  const squads = snap?.squads || []
+  const squadById = new Map(squads.map((s) => [s.id, s]))
+  for (const b of snap?.bots || []) {
+    const sq = squadById.get(b.squadId)
+    specs.push({
+      blueprintId: b.blueprintId,
+      customModelKey: b.customModelKey || sq?.customModelKey || undefined,
+      colorHex: sq?.colorHex || '#00f0ff'
+    })
+  }
+  for (const h of snap?.hosts || []) {
+    specs.push({
+      blueprintId: 'host-carrier',
+      colorHex: h.online ? (h.isControlPlane ? '#ff8c00' : '#00f0ff') : '#475569'
+    })
+  }
+  for (const w of snap?.workers || []) {
+    const colorHex =
+      w.state === 'working'
+        ? '#00ff9d'
+        : w.state === 'permission'
+          ? '#ffb800'
+          : w.state === 'failed'
+            ? '#ff2a5f'
+            : w.state === 'succeeded'
+              ? '#38bdf8'
+              : '#64748b'
+    specs.push({ blueprintId: 'worker-pod', colorHex })
+  }
+  return specs
+}
+
+// Boot live subscription with parallel Frame-1 GLB bundle prefetch
+;(async () => {
+  const corePrefetch = scene.preloadModelBundle([
+    { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
+    { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
+    { blueprintId: 'host-carrier', colorHex: '#00f0ff' },
+    { blueprintId: 'host-carrier', colorHex: '#ff8c00' },
+    { blueprintId: 'worker-pod', colorHex: '#00ff9d' }
+  ]).catch(() => undefined)
+
+  try {
+    const [snap] = await Promise.all([apiRequest('hq3d.getSnapshot', {}), corePrefetch])
+    if (snap) {
+      await scene.preloadModelBundle(collectBundleSpecsFromSnap(snap)).catch(() => undefined)
+      applySnapshot(snap)
+    }
   } catch (err) {
     showToast(`Boot snapshot error: ${err?.message || err}`)
   }
@@ -590,8 +685,8 @@ window.addEventListener('keydown', (e) => {
   if (orca && orca.plugin && typeof orca.plugin.on === 'function') {
     orca.plugin.on('hq3d.snapshot', (next) => applySnapshot(next))
   } else if (wallToken) {
-    const es = new EventSource('/api/stream')
-    es.addEventListener('snapshot', (ev) => {
+    activeEventSource = new EventSource('/api/stream')
+    activeEventSource.addEventListener('snapshot', (ev) => {
       try {
         applySnapshot(JSON.parse(ev.data))
       } catch {

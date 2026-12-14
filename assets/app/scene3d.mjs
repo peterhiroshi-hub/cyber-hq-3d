@@ -23,47 +23,47 @@ const DOCTRINES = {
     atField: 0xff9900
   },
   gundam: {
-    bg: 0x061328,
-    fog: 0x081a34,
+    bg: 0x071a38,
+    fog: 0x092248,
     gridA: 0x38bdf8,
-    gridB: 0x00ff9d,
-    ambientColor: 0xbfe2ff,
-    ambientIntensity: 0.95,
-    envIntensity: 1.25,
+    gridB: 0xfbbf24,
+    ambientColor: 0xd0ebff,
+    ambientIntensity: 1.05,
+    envIntensity: 1.38,
     keyColor: 0xffffff,
-    keyIntensity: 2.55,
-    fillColor: 0x93c5fd,
-    fillIntensity: 1.1,
-    rimA: 0x38bdf8,
-    rimAIntensity: 34,
+    keyIntensity: 2.75,
+    fillColor: 0x7dd3fc,
+    fillIntensity: 1.22,
+    rimA: 0x00f0ff,
+    rimAIntensity: 36,
     rimB: 0xfbbf24,
-    rimBIntensity: 28,
+    rimBIntensity: 34,
     atField: 0x00ff9d
   },
   eva: {
-    bg: 0x14050c,
-    fog: 0x1c0710,
-    gridA: 0xff6b00,
+    bg: 0x1c0509,
+    fog: 0x26060c,
+    gridA: 0xff5e00,
     gridB: 0xa3ff12,
-    ambientColor: 0xffc4ad,
-    ambientIntensity: 0.82,
-    envIntensity: 0.95,
-    keyColor: 0xffead6,
-    keyIntensity: 2.4,
-    fillColor: 0xfb7185,
-    fillIntensity: 0.85,
-    rimA: 0xff5500,
-    rimAIntensity: 36,
+    ambientColor: 0xffb8a0,
+    ambientIntensity: 0.80,
+    envIntensity: 0.92,
+    keyColor: 0xffdfc8,
+    keyIntensity: 2.45,
+    fillColor: 0xf43f5e,
+    fillIntensity: 0.92,
+    rimA: 0xff4800,
+    rimAIntensity: 40,
     rimB: 0xa3ff12,
-    rimBIntensity: 28,
-    atField: 0xff3b00
+    rimBIntensity: 34,
+    atField: 0xff2a00
   }
 }
 
 const CAMERA_PRESETS = {
-  overview: { pos: [0, 26, 44], target: [0, 2.2, 0] },
-  hangar: { pos: [0, 11, 23], target: [0, 1.5, 0] },
-  hosts: { pos: [0, 19, 40], target: [0, 2.0, 0] },
+  overview: { pos: [0, 29, 44], target: [0, 3.0, 0] },
+  hangar: { pos: [0, 6.2, 17.0], target: [0, 1.3, 0] },
+  hosts: { pos: [0, 21, 40], target: [0, 2.2, 0] },
   orbit: { pos: [0, 23, 33], target: [0, 10.5, 0] }
 }
 
@@ -152,6 +152,24 @@ function setCadEdgeVisibility(root, visible) {
   })
 }
 
+function isAttachedToScene(obj, scene) {
+  let cur = obj
+  while (cur) {
+    if (cur === scene) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function makeModelCacheKey(spec) {
+  return `${spec.blueprintId || ''}|${spec.customModelKey || ''}|${spec.colorHex || ''}`
+}
+
+function makeBundleRpcKey(spec) {
+  if (spec.customModelKey) return `custom:${spec.customModelKey}`
+  return `bp:${spec.blueprintId || 'gundam-command'}:${spec.colorHex || ''}`
+}
+
 function createLoadingBeacon(colorHex = '#00f0ff') {
   const group = new THREE.Group()
   group.userData.isLoadingBeacon = true
@@ -184,7 +202,6 @@ export class Scene3D {
     this.pendingLoads = new Map()
     this.rpcQueue = []
     this.rpcActive = 0
-    this.wallFetchInfo = null
     this.showCadEdges = false
     this.failedLoadRetryTimer = null
 
@@ -284,17 +301,8 @@ export class Scene3D {
     this.animate()
   }
 
-  setWallFetchInfo(wallUrl) {
-    if (!wallUrl || typeof wallUrl !== 'string') return
-    try {
-      const u = new URL(wallUrl)
-      const token = u.searchParams.get('token') || ''
-      if (token) {
-        this.wallFetchInfo = { origin: u.origin, token }
-      }
-    } catch {
-      // ignore invalid wallUrl
-    }
+  setWallFetchInfo(_wallUrl) {
+    // Wallboard same-origin requests route through apiRequest; no cross-origin fetch fallback is used in sidebar mode.
   }
 
   setShowCadEdges(enabled) {
@@ -537,9 +545,13 @@ export class Scene3D {
 
   getOverviewPreset() {
     const r = this.currentHostRadius || 26
+    const w = this.canvas?.clientWidth || this.canvas?.parentElement?.clientWidth || 1280
+    const h = this.canvas?.clientHeight || this.canvas?.parentElement?.clientHeight || 800
+    const aspect = w / Math.max(1, h)
+    const aspectScale = aspect < 0.85 ? Math.min(1.62, 0.94 / Math.max(0.45, aspect)) : 1.0
     return {
-      pos: [0, Math.round(r * 0.92), Math.round(r * 1.65)],
-      target: [0, 2.2, 0]
+      pos: [0, Math.round(r * 1.08 * aspectScale), Math.round(r * 1.66 * aspectScale)],
+      target: [0, aspect < 0.85 ? 3.8 : 3.0, 0]
     }
   }
 
@@ -618,30 +630,134 @@ export class Scene3D {
         await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt)))
       }
     }
-
-    // Optional loopback binary HTTP fallback if wallUrl is reachable
-    if (this.wallFetchInfo?.origin && this.wallFetchInfo?.token) {
-      try {
-        const id = spec.customModelKey || spec.blueprintId || 'gundam-command'
-        const q = new URLSearchParams()
-        if (spec.colorHex) q.set('color', spec.colorHex)
-        const qs = q.toString()
-        const r = await fetch(`${this.wallFetchInfo.origin}/api/models/${encodeURIComponent(id)}.glb${qs ? `?${qs}` : ''}`, {
-          headers: { 'X-HQ-Token': this.wallFetchInfo.token },
-          cache: 'no-store'
-        })
-        if (r.ok) {
-          return await r.arrayBuffer()
-        }
-      } catch {
-        // CSP or unreachable in sidebar context
-      }
-    }
     throw lastErr || new Error('Failed to load Sculta GLB')
   }
 
+  async parseGlbBase64ToTemplate(key, glbBase64) {
+    const buf = decodeBase64ToArrayBuffer(glbBase64)
+    const gltf = await new Promise((resolve, reject) => {
+      this.gltfLoader.parse(buf, '', resolve, reject)
+    })
+    if (this.disposed) {
+      disposeObject3D(gltf.scene)
+      return null
+    }
+    const root = gltf.scene || new THREE.Group()
+    root.traverse((obj) => {
+      if (obj.isMesh) {
+        obj.castShadow = true
+        obj.receiveShadow = true
+      }
+    })
+    addCadEdgeOverlays(root, 0x94d8ff, 0.26)
+    setCadEdgeVisibility(root, this.showCadEdges)
+    this.modelCache.set(key, root)
+    this.onGlbStatus({ ok: true, key })
+    return root
+  }
+
+  async preloadModelBundle(specs = []) {
+    if (this.disposed || !Array.isArray(specs) || specs.length === 0) return
+    const unique = []
+    const seen = new Set()
+    for (const sp of specs) {
+      if (!sp) continue
+      const key = makeModelCacheKey(sp)
+      if (seen.has(key) || this.modelCache.has(key) || this.pendingLoads.has(key)) continue
+      seen.add(key)
+      unique.push({ spec: sp, key, rpcKey: makeBundleRpcKey(sp) })
+    }
+    if (unique.length === 0) return
+
+    const resolvers = new Map()
+    for (const item of unique) {
+      let resolveFn
+      const p = new Promise((resolve) => {
+        resolveFn = resolve
+      })
+      this.pendingLoads.set(item.key, p)
+      resolvers.set(item.key, resolveFn)
+    }
+
+    try {
+      const BATCH_LIMIT = 6
+      for (let i = 0; i < unique.length && !this.disposed; i += BATCH_LIMIT) {
+        const chunk = unique.slice(i, i + BATCH_LIMIT)
+        const pendingQueue = [...chunk]
+        while (pendingQueue.length > 0 && !this.disposed) {
+          const res = await this.enqueueRpc(() =>
+            this.apiRequest('hq3d.getModelBundle', {
+              specs: pendingQueue.map((c) => ({
+                blueprintId: c.spec.blueprintId,
+                customModelKey: c.spec.customModelKey,
+                colorHex: c.spec.colorHex
+              })),
+              maxBytes: 700 * 1024
+            })
+          ).catch(() => null)
+
+          const modelsMap = res?.ok && res.models ? res.models : {}
+          const remaining = []
+          const parseTasks = []
+          for (const item of pendingQueue) {
+            const entry = modelsMap[item.rpcKey]
+            if (entry?.ok && entry.glbBase64) {
+              parseTasks.push(
+                this.parseGlbBase64ToTemplate(item.key, entry.glbBase64)
+                  .then((root) => {
+                    resolvers.get(item.key)?.(root)
+                    resolvers.delete(item.key)
+                    this.pendingLoads.delete(item.key)
+                  })
+                  .catch(() => {
+                    resolvers.get(item.key)?.(null)
+                    resolvers.delete(item.key)
+                    this.pendingLoads.delete(item.key)
+                  })
+              )
+            } else if (res?.truncated && !Object.prototype.hasOwnProperty.call(modelsMap, item.rpcKey)) {
+              remaining.push(item)
+            } else {
+              resolvers.get(item.key)?.(null)
+              resolvers.delete(item.key)
+              this.pendingLoads.delete(item.key)
+            }
+          }
+          await Promise.all(parseTasks)
+          if (remaining.length === pendingQueue.length) break
+          pendingQueue.splice(0, pendingQueue.length, ...remaining)
+        }
+      }
+    } finally {
+      for (const [key, resFn] of resolvers.entries()) {
+        resFn(this.modelCache.get(key) || null)
+        this.pendingLoads.delete(key)
+      }
+    }
+  }
+
+  scheduleGlbSelfHeal() {
+    if (this.failedLoadRetryTimer || this.disposed) return
+    this.failedLoadRetryTimer = setTimeout(() => {
+      this.failedLoadRetryTimer = null
+      if (this.disposed) return
+      const coreHasBeacon = this.coreAnchor?.children?.some((c) => c.userData?.isLoadingBeacon)
+      if (coreHasBeacon) {
+        this.attachGlbModel(this.coreAnchor, { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00', scale: 1.75, y: 0.28 })
+      }
+      const ramielHasBeacon = this.ramielHolder?.children?.some((c) => c.userData?.isLoadingBeacon)
+      if (ramielHasBeacon) {
+        this.attachGlbModel(this.ramielHolder, { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff', scale: 1.15, y: 0 })
+      }
+      if (this.latestSnap) {
+        this.lastRenderSig = ''
+        this.updateSnapshot(this.latestSnap)
+      }
+    }, 3000)
+  }
+
   async loadGlbTemplate(spec) {
-    const key = `${spec.blueprintId || ''}|${spec.customModelKey || ''}|${spec.colorHex || ''}`
+    const key = makeModelCacheKey(spec)
     if (this.modelCache.has(key)) return this.modelCache.get(key)
     if (this.pendingLoads.has(key)) return this.pendingLoads.get(key)
 
@@ -651,6 +767,10 @@ export class Scene3D {
         const gltf = await new Promise((resolve, reject) => {
           this.gltfLoader.parse(buf, '', resolve, reject)
         })
+        if (this.disposed) {
+          disposeObject3D(gltf.scene)
+          return null
+        }
         const root = gltf.scene || new THREE.Group()
         root.traverse((obj) => {
           if (obj.isMesh) {
@@ -665,16 +785,7 @@ export class Scene3D {
         return root
       } catch (err) {
         this.onGlbStatus({ ok: false, key, error: err?.message || String(err) })
-        // Schedule automatic self-heal rebuild rather than locking onto permanent fallback shapes
-        if (!this.failedLoadRetryTimer && !this.disposed) {
-          this.failedLoadRetryTimer = setTimeout(() => {
-            this.failedLoadRetryTimer = null
-            if (!this.disposed && this.latestSnap) {
-              this.lastRenderSig = ''
-              this.updateSnapshot(this.latestSnap)
-            }
-          }, 3000)
-        }
+        this.scheduleGlbSelfHeal()
         return null
       } finally {
         this.pendingLoads.delete(key)
@@ -686,15 +797,30 @@ export class Scene3D {
   }
 
   attachGlbModel(parent, spec) {
-    const beacon = createLoadingBeacon(spec.colorHex || '#00f0ff')
+    const cached = this.modelCache.get(makeModelCacheKey(spec))
     const s = spec.scale || 1
-    beacon.scale.set(s, s, s)
-    beacon.position.y = spec.y ?? 0
-    parent.add(beacon)
+    if (cached) {
+      const clone = cached.clone()
+      clone.scale.set(s, s, s)
+      clone.position.y = spec.y ?? 0
+      setCadEdgeVisibility(clone, this.showCadEdges)
+      parent.add(clone)
+      return
+    }
+    const existingBeacon = parent.children.find((c) => c.userData?.isLoadingBeacon)
+    const beacon = existingBeacon || createLoadingBeacon(spec.colorHex || '#00f0ff')
+    if (!existingBeacon) {
+      beacon.scale.set(s, s, s)
+      beacon.position.y = spec.y ?? 0
+      parent.add(beacon)
+    }
 
     this.loadGlbTemplate(spec).then((tpl) => {
-      if (this.disposed || !parent.parent) return
-      if (!tpl) return
+      if (this.disposed || !isAttachedToScene(parent, this.scene)) return
+      if (!tpl) {
+        this.scheduleGlbSelfHeal()
+        return
+      }
       if (beacon.parent === parent) {
         disposeObject3D(beacon)
         parent.remove(beacon)
@@ -1306,7 +1432,7 @@ export class Scene3D {
       if (vec.z > 1 || vec.z < -1) return { i, visible: false, isSel, isHov, prio: 0 }
       const x = (vec.x * 0.5 + 0.5) * w
       const y = (-vec.y * 0.5 + 0.5) * h
-      if (x < 10 || x > w - 10 || y < 16 || y > h - 10) return { i, visible: false, isSel, isHov, prio: 0 }
+      if (x < 10 || x > w - 10 || y < 14 || y > h) return { i, visible: false, isSel, isHov, prio: 0 }
       const prio = isSel ? 120 : isHov ? 110 : (entry.priority ?? 20)
       return { i, visible: true, x, y, isSel, isHov, prio, entry }
     })
@@ -1319,10 +1445,14 @@ export class Scene3D {
       const boxW = Math.min(200, Math.max(68, item.entry.text.length * 5.8 + 14))
       const boxH = 20
       const clampedX = Math.max(boxW / 2 + 6, Math.min(w - boxW / 2 - 6, item.x))
+      const inBottomCamPillBand = Math.abs(clampedX - w / 2) < 175
+      const maxLabelY = inBottomCamPillBand ? Math.max(44, h - 56) : h - 14
+      const clampedY = Math.max(24, Math.min(maxLabelY, item.y))
+      item.y = clampedY
       const left = clampedX - boxW / 2
       const right = clampedX + boxW / 2
-      const top = item.y - boxH
-      const bottom = item.y
+      const top = clampedY - boxH
+      const bottom = clampedY
       item.clampedX = clampedX
       const overlaps = placed.some(
         (r) => left < r.right + 5 && right > r.left - 5 && top < r.bottom + 4 && bottom > r.top - 4
@@ -1527,9 +1657,13 @@ export class ForgePreview3D {
   }
 
   async setGlbBase64(b64) {
-    if (!this.renderer || !b64) return
+    if (this.disposed || !this.renderer || !b64) return
     const buf = decodeBase64ToArrayBuffer(b64)
     const gltf = await new Promise((resolve, reject) => this.gltfLoader.parse(buf, '', resolve, reject))
+    if (this.disposed) {
+      disposeObject3D(gltf.scene)
+      return
+    }
     while (this.modelRoot.children.length) {
       const child = this.modelRoot.children[0]
       disposeObject3D(child)

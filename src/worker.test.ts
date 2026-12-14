@@ -28,8 +28,10 @@ import {
   buildRexFleetOverview,
   diffOpsFeed,
   discoverHostDescriptors,
+  discoverRexHosts,
   extractWorktreeAgentActivity,
   isWorkerStalled,
+  resolveBin,
   unwrapOrcaCliEnvelope
 } from './telemetry.ts'
 import { CyberHq3dRuntime } from './worker.ts'
@@ -57,7 +59,7 @@ describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
       assert.equal(warm.glb.byteLength, cold.glb.byteLength)
     }
 
-    // Craftsmanship Gate: every built-in blueprint & showcase preset must pass strict eval + lint({ includeRawBox: false })
+    // Craftsmanship Gate: every built-in blueprint & showcase preset must pass strict eval + lint({ includeRawBox: true })
     const engine = await kernel.getEngine()
     for (const bp of SCULTA_BLUEPRINTS) {
       const sess = engine.createSession()
@@ -69,9 +71,9 @@ describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
           assert.equal(inv.non_manifold_edges, 0, `${bp.id}:${partName} NM must be 0`)
           assert.equal(inv.boundary_edges, 0, `${bp.id}:${partName} B must be 0`)
         }
-        const lint = sess.lint({ includeRawBox: false })
-        assert.equal(lint.clean, true, `${bp.id} lint({ includeRawBox: false }) must be clean: ${JSON.stringify(lint.findings)}`)
-        assert.equal(lint.findings.some((f) => f.code === 'PART_INTERSECTION' || f.code === 'FLOATING_SHELL'), false)
+        const lint = sess.lint({ includeRawBox: true })
+        assert.equal(lint.clean, true, `${bp.id} lint({ includeRawBox: true }) must be clean: ${JSON.stringify(lint.findings)}`)
+        assert.equal(lint.findings.some((f) => f.code === 'PART_INTERSECTION' || f.code === 'FLOATING_SHELL' || f.code === 'RAW_BOX'), false)
       } finally {
         sess.free()
       }
@@ -83,8 +85,8 @@ describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
       try {
         const obs = sess.eval(code, { strict: true, unit: pr.unit })
         assert.equal(obs.ok, true, `${pr.id} strict eval must pass`)
-        const lint = sess.lint({ includeRawBox: false })
-        assert.equal(lint.clean, true, `${pr.id} lint({ includeRawBox: false }) must be clean: ${JSON.stringify(lint.findings)}`)
+        const lint = sess.lint({ includeRawBox: true })
+        assert.equal(lint.clean, true, `${pr.id} lint({ includeRawBox: true }) must be clean: ${JSON.stringify(lint.findings)}`)
       } finally {
         sess.free()
       }
@@ -1073,6 +1075,156 @@ describe('7. v0.2.0 Sculta CAD Studio & Multi-Host / Active-Bot Telemetry', () =
     } finally {
       await runtime.dispose()
       await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents Studio preset switch corruption, preserves single-part inst() exports, and returns clean bundle GLBs', async () => {
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r1-studio-'))
+    const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+    const runtime = new CyberHq3dRuntime(null, { kernel, cli: async () => null, rexBin: null })
+    try {
+      const gundamCode = renderBlueprintScript('gundam-command', '#00f0ff')
+      const flangeCode = renderShowcasePresetScript('flange-5hole')!
+
+      const eval1 = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'eval',
+        studioId: 'preset-switch-test',
+        code: gundamCode,
+        unit: 'm',
+        strict: true
+      })) as { ok: boolean; parts?: Record<string, unknown> }
+      assert.equal(eval1.ok, true)
+      assert.ok(eval1.parts && 'leg_l' in eval1.parts)
+
+      // Preset switch with replace: true must reset previous multi-part & inst() state cleanly
+      const eval2 = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'eval',
+        studioId: 'preset-switch-test',
+        code: flangeCode,
+        unit: 'mm',
+        strict: true,
+        replace: true
+      })) as { ok: boolean; parts?: Record<string, unknown>; lint?: { clean: boolean } }
+      assert.equal(eval2.ok, true)
+      assert.deepEqual(Object.keys(eval2.parts || {}), ['flange'])
+      assert.equal(eval2.lint?.clean, true)
+
+      // Single-part + inst(...) must retain instances in both compileScriptToGlb & studioAction eval
+      const singleWithInst = `
+_fin = box(0.2, 0.2, 0.6) | bevel(sharp, 0.02) | mat("fin_mat", color=(0.1, 0.8, 1.0), metallic=0.8)
+fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group="demo/fins")
+main = cyl(0.3, 0.4, z0=0) | bevel(top_rim, 0.02) | move(3.0, 0.0, 0.0) | mat("base_mat", color=(0.5, 0.6, 0.7), metallic=0.8)
+`.trim()
+      const singleOnly = `main = cyl(0.3, 0.4, z0=0) | bevel(top_rim, 0.02) | move(3.0, 0.0, 0.0) | mat("base_mat", color=(0.5, 0.6, 0.7), metallic=0.8)`
+      const withInst = `
+_fin = box(0.2, 0.2, 0.6) | bevel(sharp, 0.02) | mat("fin_mat", color=(0.1, 0.8, 1.0), metallic=0.8)
+fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group="demo/fins")
+`.trim()
+      const sculta = new ScultaKernel()
+      const plainGlb = await sculta.compileScriptToGlb(singleOnly, { strict: true })
+      const instGlb = await sculta.compileScriptToGlb(singleWithInst, { strict: true })
+      assert.ok(instGlb.glb.byteLength > plainGlb.glb.byteLength)
+      const instJsonChunkLen = Buffer.from(instGlb.glb).readUInt32LE(12)
+      const instGltfText = Buffer.from(instGlb.glb).subarray(20, 20 + instJsonChunkLen).toString('utf8')
+      const instGltf = JSON.parse(instGltfText) as { nodes?: unknown[] }
+      assert.ok((instGltf.nodes?.length || 0) >= 4, 'single-part + inst() GLB must retain main part and all 3 instances')
+
+      // hq3d.getModelBundle batch RPC & maxBytes truncation
+      const bundleRes = (await runtime.handleRpc('hq3d.getModelBundle', {
+        specs: [
+          { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
+          { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
+          { blueprintId: 'worker-pod', colorHex: '#00ff9d' }
+        ],
+        maxBytes: 720 * 1024
+      })) as { ok: boolean; models: Record<string, { ok: boolean; glbBase64?: string }> }
+      assert.equal(bundleRes.ok, true)
+      assert.equal(bundleRes.models['bp:nerv-magi-core:#ff6b00']?.ok, true)
+      assert.equal(bundleRes.models['bp:ramiel-octahedron:#00d4ff']?.ok, true)
+      assert.equal(bundleRes.models['bp:worker-pod:#00ff9d']?.ok, true)
+      assertValidGlb(Buffer.from(bundleRes.models['bp:worker-pod:#00ff9d']?.glbBase64 || '', 'base64'))
+    } finally {
+      await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('maintains deterministic snap.hosts order under out-of-order async timing and extracts ssh:// Rex endpoints + ORCA_CLI_COMMAND', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r1-tel-'))
+    const prevEnv = process.env.ORCA_CLI_COMMAND
+    try {
+      // Test ORCA_CLI_COMMAND resolution
+      const fakeOrca = path.join(tmpDir, 'orca-custom')
+      await fs.writeFile(fakeOrca, '#!/bin/sh\necho "{}"\n', { mode: 0o755 })
+      process.env.ORCA_CLI_COMMAND = fakeOrca
+      assert.equal(await resolveBin('orca'), fakeOrca)
+
+      // Test ssh:// extraction in discoverRexHosts + discoverHostDescriptors
+      const fakeRex = path.join(tmpDir, 'rex-mock')
+      const mockJson = JSON.stringify({
+        hosts: [
+          { host: { label: 'gpu-rig', endpoints: ['http://gpu-rig.local:7501', 'ssh://ops@10.20.30.40:22'] } },
+          { host: { label: 'laptop-box', endpoints: ['ssh://dev@laptop-box.example.net'] } }
+        ]
+      })
+      await fs.writeFile(fakeRex, `#!/bin/sh\necho '${mockJson}'\n`, { mode: 0o755 })
+      const rexHosts = await discoverRexHosts(fakeRex)
+      assert.equal(rexHosts.find((h) => h.label === 'gpu-rig')?.sshTarget, 'ops@10.20.30.40')
+      assert.equal(rexHosts.find((h) => h.label === 'laptop-box')?.sshTarget, 'dev@laptop-box.example.net')
+
+      const merged = discoverHostDescriptors({
+        localHostname: 'control-node.local',
+        rawEnvs: [{ id: 'e1', name: 'gpu-rig', status: 'connected' }],
+        rawHosts: [],
+        discoveredRexHosts: rexHosts,
+        sshTargets: {},
+        hubRelays: {}
+      })
+      assert.equal(merged.find((h) => h.id === 'gpu-rig')?.sshTarget, 'ops@10.20.30.40')
+
+      // Deterministic host order when first host resolves slower than third host
+      const tmpBots = path.join(tmpDir, 'bots')
+      await fs.mkdir(tmpBots, { recursive: true })
+      const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+      const runtime = new CyberHq3dRuntime(null, {
+        kernel,
+        rexBin: null,
+        cli: async (args) => {
+          if (args[0] === 'environment' && args[1] === 'list') {
+            return {
+              environments: [
+                { id: 'e-a', name: 'host-slow', status: 'connected' },
+                { id: 'e-b', name: 'host-mid', status: 'connected' },
+                { id: 'e-c', name: 'host-fast', status: 'connected' }
+              ]
+            }
+          }
+          if (args[0] === 'host' && args[1] === 'list') return { hosts: [] }
+          if (args[0] === 'bot' && args[1] === 'list') return { bots: [] }
+          if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] }
+          if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+            const envIdx = args.indexOf('--environment')
+            const envName = envIdx >= 0 ? args[envIdx + 1] : ''
+            if (envName === 'host-slow') await new Promise((r) => setTimeout(r, 45))
+            if (envName === 'host-mid') await new Promise((r) => setTimeout(r, 20))
+            return { workers: [] }
+          }
+          return null
+        }
+      })
+      try {
+        const snap = await runtime.refreshSnapshot()
+        assert.deepEqual(
+          snap.hosts.map((h) => h.id),
+          ['local', 'host-slow', 'host-mid', 'host-fast']
+        )
+      } finally {
+        await runtime.dispose()
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.ORCA_CLI_COMMAND
+      else process.env.ORCA_CLI_COMMAND = prevEnv
+      await fs.rm(tmpDir, { recursive: true, force: true })
     }
   })
 })

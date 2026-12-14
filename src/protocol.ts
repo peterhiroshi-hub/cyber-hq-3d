@@ -477,6 +477,7 @@ export type ScultaStudioActionInput =
       studioId?: string
       code: string
       strict?: boolean
+      replace?: boolean
       unit?: ScultaUnit
       part?: string
       includePng?: boolean
@@ -489,6 +490,7 @@ export type ScultaStudioActionInput =
       studioId?: string
       code?: string
       strict?: boolean
+      replace?: boolean
       unit?: ScultaUnit
       view?: ScultaView
       size?: number
@@ -498,6 +500,7 @@ export type ScultaStudioActionInput =
       studioId?: string
       code?: string
       strict?: boolean
+      replace?: boolean
       unit?: ScultaUnit
     }
   | {
@@ -510,6 +513,11 @@ export type ScultaStudioActionInput =
       studioId?: string
       txAction: 'checkpoint' | 'rollback' | 'undo' | 'reset'
       tag?: string
+      part?: string
+      includePng?: boolean
+      includeSvg?: boolean
+      view?: ScultaView
+      size?: number
     }
 
 export interface ScultaStudioResult {
@@ -595,6 +603,17 @@ declare module 'orca' {
     'hq3d.getSnapshot': { output: Hq3dSnapshot }
     'hq3d.refresh': { output: Hq3dSnapshot }
     'hq3d.getModelGlb': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string; includeDiagnostics?: boolean }; output: ScultaCompileResult }
+    'hq3d.getModelBundle': {
+      input: {
+        specs: Array<{ blueprintId?: string; customModelKey?: string; colorHex?: string }>
+        maxBytes?: number
+      }
+      output: {
+        ok: boolean
+        models: Record<string, ScultaCompileResult>
+        truncated?: boolean
+      }
+    }
     'hq3d.getBlueprintSource': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string; presetId?: string }; output: { ok: boolean; code?: string; name?: string; unit?: ScultaUnit; error?: string } }
     'hq3d.compileSculta': { input: { code: string; strict?: boolean; unit?: ScultaUnit; assignTarget?: { kind: 'bot' | 'squad'; id: string }; modelName?: string }; output: ScultaCompileResult & { modelKey?: string } }
     'hq3d.exportSculta': { input: { code: string; format: ScultaExportFormat; strict?: boolean; unit?: ScultaUnit; view?: string; size?: number }; output: ScultaExportResult }

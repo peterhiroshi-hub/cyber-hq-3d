@@ -29,7 +29,7 @@ export function execFileAsync(
   options: { timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined> } = {}
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { maxBuffer: 4 * 1024 * 1024, ...options }, (error, stdout, stderr) => {
+    execFile(file, args, { maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout, stderr) => {
       if (error) reject(error)
       else resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
     })
@@ -229,8 +229,20 @@ export function extractEndpointHost(endpoint?: string | null): string | null {
 }
 
 export async function resolveBin(name: string, extraPaths: string[] = []): Promise<string | null> {
+  const orcaEnv = name === 'orca' ? process.env.ORCA_CLI_COMMAND?.trim() : ''
+  const orcaAppPaths =
+    name === 'orca'
+      ? [
+          '/Applications/Orca.app/Contents/Resources/bin/orca',
+          '/Applications/Orca Canary.app/Contents/Resources/bin/orca',
+          path.join(os.homedir(), 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca'),
+          path.join(os.homedir(), 'Applications', 'Orca Canary.app', 'Contents', 'Resources', 'bin', 'orca')
+        ]
+      : []
   const candidates = [
+    ...(orcaEnv ? [orcaEnv] : []),
     ...extraPaths,
+    ...orcaAppPaths,
     path.join(os.homedir(), '.local', 'bin', name),
     path.join(os.homedir(), '.config', 'orca', 'cli', 'bin', name),
     `/usr/local/bin/${name}`,
@@ -495,6 +507,21 @@ export function fetchHubRelaySnapshot(baseUrl: string, token: string): Promise<{
 export interface RexDiscoveredHost {
   label: string
   endpointHost: string | null
+  sshTarget?: string | null
+}
+
+function extractSshTargetFromEndpoint(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const ep = raw.trim()
+  if (!ep.toLowerCase().startsWith('ssh://')) return null
+  try {
+    const u = new URL(ep)
+    if (!u.hostname) return null
+    const target = u.username ? `${u.username}@${u.hostname}` : u.hostname
+    return isValidSshTarget(target) ? target : null
+  } catch {
+    return null
+  }
 }
 
 function isValidEndpointHost(host: string): boolean {
@@ -518,8 +545,14 @@ export async function discoverRexHosts(rexBin: string | null): Promise<RexDiscov
       const label = typeof h.label === 'string' ? h.label.trim() : ''
       if (!isValidRexId(label)) continue
       const eps = Array.isArray(h.endpoints) ? h.endpoints : []
-      const firstEp = typeof eps[0] === 'string' ? eps[0] : ''
-      out.push({ label, endpointHost: extractEndpointHost(firstEp) })
+      let endpointHost: string | null = null
+      let sshTarget: string | null = null
+      for (const ep of eps) {
+        if (typeof ep !== 'string') continue
+        if (!endpointHost) endpointHost = extractEndpointHost(ep)
+        if (!sshTarget) sshTarget = extractSshTargetFromEndpoint(ep)
+      }
+      out.push({ label, endpointHost, sshTarget })
     }
     return out
   } catch {
@@ -1299,6 +1332,7 @@ export function discoverHostDescriptors(params: {
       label: rh.label,
       kind: 'rex',
       canQueryEnvCli: false,
+      sshTarget: rh.sshTarget || undefined,
       endpointHost: rh.endpointHost,
       rexHostLabel: rh.label,
       hintedOnline: true

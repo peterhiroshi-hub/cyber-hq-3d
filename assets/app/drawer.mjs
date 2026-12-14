@@ -15,24 +15,38 @@ const SQUAD_COLORS = [
   ['emerald', '#00ff9d']
 ]
 
-const STARTER_FORGE_SCRIPT = `def fin_blade(x0) = box(0.06, 0.14, 0.52, at=(x0, -0.34, 1.48))
-  | bevel(sharp, 0.01, segs=2)
-
-chassis = loft([(0.0, [(-0.26,-0.14),(0.26,-0.14),(0.26,0.14),(-0.26,0.14)]), (0.72, [(-0.18,-0.12),(0.18,-0.12),(0.18,0.12),(-0.18,0.12)])])
+const STARTER_FORGE_SCRIPT = `chassis = loft([(0.0, [(-0.26,-0.14),(0.26,-0.14),(0.26,0.14),(-0.26,0.14)]), (0.72, [(-0.18,-0.12),(0.18,-0.12),(0.18,0.12),(-0.18,0.12)])])
   | bevel(sharp, 0.012, segs=2)
   | mat("chassis", color=(0.20, 0.24, 0.32), metallic=0.84, roughness=0.26)
 
-armor = loft([(0.72, [(-0.28,-0.16),(0.28,-0.16),(0.28,0.18),(-0.28,0.18)]), (1.20, [(-0.40,-0.22),(0.40,-0.22),(0.40,0.22),(-0.40,0.22)])])
-  | cut(box(0.24, 0.10, 0.14, at=(0, 0.18, 1.02)))
-  | bevel(sharp, 0.015, segs=2)
+armor = loft([(0.72, [(-0.28,-0.16),(0.28,-0.16),(0.28,0.16),(-0.28,0.16)]), (1.20, [(-0.40,-0.22),(0.40,-0.22),(0.40,0.22),(-0.40,0.22)])])
+  | add(box(0.84, 0.30, 0.22, at=(0.0, 0.0, 1.09)))
+  | cut(box(0.24, 0.09, 0.14, at=(0.0, -0.20, 1.02)))
+  | bevel(sharp, 0.014, segs=2)
   | mat("armor", color=(0.00, 0.94, 1.00), metallic=0.62, roughness=0.22)
 
-visor = box(0.20, 0.04, 0.10, at=(0, 0.16, 1.02))
+visor = box(0.20, 0.04, 0.10, at=(0.0, -0.175, 1.02))
   | bevel(sharp, 0.006)
   | mat("visor", color=(1.0, 0.72, 0.0), metallic=0.25, roughness=0.10, emissive=(1.0, 0.65, 0.0), emissive_strength=2.3)
 
-_wing = fin_blade(0) | mat("wing_accent", color=(0.00, 0.94, 1.00), metallic=0.66, roughness=0.22)
-wings = inst(_wing, at=[(-0.54, 0, 0), (0.54, 0, 0)], group="mecha/wings")`
+_pauldron = box(0.26, 0.28, 0.22) | bevel(sharp, 0.014, segs=2) | mat("wing_accent", color=(0.00, 0.94, 1.00), metallic=0.66, roughness=0.22)
+pauldrons = inst(_pauldron, at=[(-0.55, 0.0, 1.09), (0.55, 0.0, 1.09)], group="mecha/shoulders")`
+
+function encodeUtf8Base64(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ''))
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  }
+  return btoa(bin)
+}
+
+function cssEsc(val) {
+  if (typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.escape === 'function') {
+    return globalThis.CSS.escape(String(val ?? ''))
+  }
+  return String(val ?? '').replace(/[^A-Za-z0-9_-]/g, (c) => `\\${c}`)
+}
 
 const STUDIO_SNIPPETS = [
   ['Beveled Box', 'part = box(1.0, 0.8, 0.4, z0=0) | bevel(top_rim, 0.04, segs=2) | mat("alloy", color=(0.2, 0.7, 0.95), metallic=0.82, roughness=0.24)'],
@@ -103,6 +117,7 @@ export class CommandDrawer {
     this.onRefresh = onRefresh
     this.onOpenView = callbacks.onOpenView || (() => {})
     this.onOpenIntent = callbacks.onOpenIntent || (() => {})
+    this.onInspectEntity = callbacks.onInspectEntity || ((pick) => this.selectEntity(pick))
 
     this.activeView = 'theater'
     this.activeTab = 'inspect'
@@ -171,7 +186,7 @@ export class CommandDrawer {
     this.fleetContainer = fleetEl
     this.rexContainer = rexEl
     this.studioContainer = studioEl
-    for (const el of [fleetEl, rexEl, studioEl]) {
+    for (const el of [fleetEl, rexEl]) {
       el?.addEventListener('input', (e) => {
         const target = e.target
         if (!target || (target.tagName !== 'INPUT' && target.tagName !== 'TEXTAREA')) return
@@ -184,6 +199,7 @@ export class CommandDrawer {
 
   setActiveView(view) {
     this.activeView = view
+    this.dirtyFields.clear()
     if (view !== 'studio' && this.studioState.preview) {
       this.studioState.preview.dispose()
       this.studioState.preview = null
@@ -243,7 +259,7 @@ export class CommandDrawer {
     const ae = document.activeElement
     const isEditing = Boolean(
       ae &&
-        (this.bodyEl?.contains(ae) || this.fleetContainer?.contains(ae) || this.studioContainer?.contains(ae)) &&
+        (this.bodyEl?.contains(ae) || this.fleetContainer?.contains(ae) || this.rexContainer?.contains(ae)) &&
         (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')
     )
     if (isEditing || this.dirtyFields.size > 0 || Boolean(this.renamingSquadId)) {
@@ -270,6 +286,8 @@ export class CommandDrawer {
     this.studioState.assignId = id || ''
     if (blueprintId) this.studioState.presetId = blueprintId
     if (presetId) this.studioState.presetId = presetId
+    this.studioState.selectedPart = ''
+    this.studioState.txMessage = ''
     this.studioState.result = null
     await this.safeRun(async () => {
       const src = await this.apiRequest('hq3d.getBlueprintSource', { blueprintId, customModelKey, colorHex, presetId })
@@ -279,7 +297,7 @@ export class CommandDrawer {
       }
     })
     this.onOpenView('studio')
-    await this.runStudioEval()
+    await this.runStudioEval({ replace: true })
   }
 
   async runStudioEval(extra = {}) {
@@ -292,6 +310,7 @@ export class CommandDrawer {
         studioId: this.studioState.studioId,
         code: this.studioState.code,
         strict: this.studioState.strict,
+        replace: Boolean(extra.replace),
         unit: this.studioState.unit,
         part: this.studioState.selectedPart || undefined,
         includePng: this.studioState.viewportMode === 'png' || extra.includePng,
@@ -560,6 +579,9 @@ export class CommandDrawer {
               </div>
             </div>
           `).join('') || '<span class="badge">No active workers</span>'}
+          ${this.inspectedWorker && workers.some((w) => w.dispatchId && w.dispatchId === this.inspectedWorker.dispatchId)
+            ? `<pre class="pre-box">${esc(JSON.stringify(this.inspectedWorker.raw, null, 2))}</pre>`
+            : ''}
         </div>
 
         <div class="card">
@@ -1044,7 +1066,7 @@ export class CommandDrawer {
       el.addEventListener('click', () => {
         const b = bots.find((x) => x.id === el.dataset.fInspectBot)
         if (b) {
-          this.selectEntity({ kind: 'bot', id: b.id, botName: b.name })
+          this.onInspectEntity({ kind: 'bot', id: b.id, botName: b.name })
           this.onOpenView('theater')
         }
       })
@@ -1159,7 +1181,7 @@ export class CommandDrawer {
       el.addEventListener('click', () => this.safeRun(async () => {
         const blk = el.dataset.rexBlk
         const dec = el.dataset.rexDec
-        const text = dec === 'custom' ? container.querySelector(`[data-rex-reply-txt="${blk}"]`)?.value || '' : undefined
+        const text = dec === 'custom' ? container.querySelector(`[data-rex-reply-txt="${cssEsc(blk)}"]`)?.value || '' : undefined
         const res = await this.apiRequest('hq3d.rexAction', {
           action: 'sendDecision',
           host: el.dataset.rexHost,
@@ -1178,6 +1200,10 @@ export class CommandDrawer {
     const container = this.studioContainer
     if (!container || !this.snap) return
     const st = this.studioState
+    if (st.viewportMode !== '3d' && st.preview) {
+      st.preview.dispose()
+      st.preview = null
+    }
     const res = st.result
     const inv = res?.invariants
     const lint = res?.lint
@@ -1239,7 +1265,7 @@ export class CommandDrawer {
                     ? `<img class="studio-img" src="data:image/png;base64,${res.pngBase64}" alt="Sculta 4-View Studio Render" />`
                     : '<span class="badge">Rendering Studio PNG...</span>')
                   : (res?.svg
-                    ? `<div class="studio-svg-wrap">${res.svg}</div>`
+                    ? `<img class="studio-img" src="data:image/svg+xml;base64,${encodeUtf8Base64(res.svg)}" alt="Sculta Dimensioned SVG Blueprint" />`
                     : '<span class="badge">Rendering Dimensioned SVG Blueprint...</span>')}
             </div>
 
@@ -1422,20 +1448,20 @@ export class CommandDrawer {
       this.renderStudioView()
     }))
 
-    container.querySelector('#btn-st-edges')?.addEventListener('click', () => {
+    container.querySelector('#btn-st-edges')?.addEventListener('click', (e) => {
       st.cadEdges = !st.cadEdges
       st.preview?.setCadEdges(st.cadEdges)
-      this.renderStudioView()
+      e.currentTarget.classList.toggle('active', st.cadEdges)
     })
-    container.querySelector('#btn-st-wire')?.addEventListener('click', () => {
+    container.querySelector('#btn-st-wire')?.addEventListener('click', (e) => {
       st.wireframe = !st.wireframe
       st.preview?.setWireframe(st.wireframe)
-      this.renderStudioView()
+      e.currentTarget.classList.toggle('active', st.wireframe)
     })
-    container.querySelector('#btn-st-turn')?.addEventListener('click', () => {
+    container.querySelector('#btn-st-turn')?.addEventListener('click', (e) => {
       st.turntable = !st.turntable
       st.preview?.setTurntable(st.turntable)
-      this.renderStudioView()
+      e.currentTarget.classList.toggle('active', st.turntable)
     })
     container.querySelector('#btn-st-cam-reset')?.addEventListener('click', () => {
       st.preview?.resetCamera()
@@ -1461,15 +1487,23 @@ export class CommandDrawer {
         st.unit = src.unit || 'm'
         st.selectedPart = ''
         st.txMessage = ''
-        await this.runStudioEval({ includePng: st.viewportMode === 'png', includeSvg: st.viewportMode === 'svg' })
+        await this.runStudioEval({ replace: true, includePng: st.viewportMode === 'png', includeSvg: st.viewportMode === 'svg' })
       }
     }))
 
     container.querySelector('#st-unit-select')?.addEventListener('change', (e) => {
       st.unit = e.target.value
+      if (st.result) {
+        delete st.result.pngBase64
+        delete st.result.svg
+      }
     })
     container.querySelector('#studio-code')?.addEventListener('input', (e) => {
       st.code = e.target.value
+      if (st.result) {
+        delete st.result.pngBase64
+        delete st.result.svg
+      }
     })
     container.querySelector('#btn-st-compile')?.addEventListener('click', () => this.safeRun(async () => {
       st.code = container.querySelector('#studio-code')?.value || st.code
@@ -1482,7 +1516,12 @@ export class CommandDrawer {
         const r = await this.apiRequest('hq3d.studioAction', {
           action: 'tx',
           studioId: st.studioId,
-          txAction
+          txAction,
+          part: st.selectedPart || undefined,
+          includePng: st.viewportMode === 'png',
+          includeSvg: st.viewportMode === 'svg',
+          view: st.pngView,
+          size: 768
         })
         if (r?.ok) {
           st.result = r
@@ -1495,9 +1534,12 @@ export class CommandDrawer {
       }))
     }
 
-    container.querySelector('#btn-st-strict')?.addEventListener('click', () => {
+    container.querySelector('#btn-st-strict')?.addEventListener('click', (e) => {
       st.strict = !st.strict
-      this.renderStudioView()
+      const btn = e.currentTarget
+      btn.textContent = `Strict: ${st.strict ? 'ON' : 'OFF'}`
+      btn.classList.toggle('ok', st.strict)
+      btn.classList.toggle('warn', !st.strict)
     })
 
     for (const el of container.querySelectorAll('[data-snippet-idx]')) {
