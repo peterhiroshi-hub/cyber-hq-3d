@@ -21,6 +21,7 @@ import type {
   NeedsYouItem,
   RexActionInput,
   RexIntegrationMode,
+  ScultaStudioActionInput,
   SkillsActionInput,
   SkillsQueryInput,
   TeamSquadConfig,
@@ -31,11 +32,13 @@ import type {
 } from './protocol.ts'
 import {
   SCULTA_BLUEPRINTS,
+  SCULTA_STUDIO_PRESETS,
   isValidBlueprintId,
   renderBlueprintScript,
+  renderShowcasePresetScript,
   type BlueprintId
 } from './sculta-blueprints.ts'
-import { ScultaKernel, type ScultaExportFormat } from './sculta-engine.ts'
+import { ScultaKernel, normalizeScultaUnit, type ScultaExportFormat } from './sculta-engine.ts'
 import {
   OrcaKernelService,
   defaultBlueprintForRole,
@@ -61,10 +64,12 @@ import {
   collectRsiEvalMetrics,
   createDefaultCliRunner,
   diffOpsFeed,
+  discoverHostDescriptors,
   discoverRexHosts,
   execFileAsync,
-  extractEndpointHost,
+  extractWorktreeAgentActivity,
   fetchHubRelaySnapshot,
+  isBotTurnActiveState,
   isWorkerStalled,
   mapConcurrentBounded,
   normalizeWorkerState,
@@ -74,8 +79,10 @@ import {
   resolveBin,
   type CliRunner,
   type RawBot,
+  type RawBotClient,
   type RawBotDispatch,
   type RawEnv,
+  type RawHostEntry,
   type RawNeedsYouItem,
   type RawWorker,
   type RawWorktreePs,
@@ -182,6 +189,7 @@ export interface RuntimeDeps {
   sculta?: ScultaKernel
   kernel?: OrcaKernelService
   cli?: CliRunner
+  rexBin?: string | null
 }
 
 export class CyberHq3dRuntime {
@@ -190,6 +198,7 @@ export class CyberHq3dRuntime {
   readonly kernel: OrcaKernelService
   readonly cli: CliRunner
   private readonly orca: OrcaWorkerApi | null
+  private readonly rexBinOverride?: string | null
 
   latestSnapshot: Hq3dSnapshot | null = null
   private opsFeed: HqOpsFeedEntry[] = []
@@ -218,6 +227,7 @@ export class CyberHq3dRuntime {
     this.sculta = deps.sculta || new ScultaKernel(this.pluginRoot)
     this.kernel = deps.kernel || new OrcaKernelService()
     this.cli = deps.cli || createDefaultCliRunner()
+    this.rexBinOverride = deps.rexBin
   }
 
   async loadPersistedState(): Promise<void> {
@@ -328,9 +338,10 @@ export class CyberHq3dRuntime {
 
   private async collectSnapshotImpl(): Promise<Hq3dSnapshot> {
     const cfg = await this.readSettings()
-    const [envsRes, localBotsRes, localBotsFs, localPsRes, localWorkersRes, localMetrics, rexBin, rsiEval] =
+    const [envsRes, hostListRes, localBotsRes, localBotsFs, localPsRes, localWorkersRes, localMetrics, rexBin, rsiEval, hostAgentsRes] =
       await Promise.all([
         this.cli(['environment', 'list', '--json']),
+        this.cli(['host', 'list', '--json']),
         cfg.controlEnvironment
           ? this.cli(['bot', 'list', '--environment', cfg.controlEnvironment, '--json'])
           : this.cli(['bot', 'list', '--json']),
@@ -338,18 +349,40 @@ export class CyberHq3dRuntime {
         this.cli(['worktree', 'ps', '--since', '7d', '--json']),
         this.cli(['orchestration', 'worker-list', '--json']),
         collectLocalMetrics(),
-        cfg.rexIntegration === 'off' ? Promise.resolve(null) : resolveBin('rex'),
-        collectRsiEvalMetrics()
+        cfg.rexIntegration === 'off'
+          ? Promise.resolve(null)
+          : this.rexBinOverride !== undefined
+            ? Promise.resolve(this.rexBinOverride)
+            : resolveBin('rex'),
+        collectRsiEvalMetrics(),
+        this.orca?.host?.call<{ agents?: Array<Record<string, unknown>> }>('agents.list').catch(() => null)
       ])
 
     const rawEnvs: RawEnv[] = Array.isArray((envsRes as { environments?: unknown })?.environments)
       ? ((envsRes as { environments: RawEnv[] }).environments)
       : []
+    const rawHostEntries: RawHostEntry[] = Array.isArray((hostListRes as { hosts?: unknown })?.hosts)
+      ? ((hostListRes as { hosts: RawHostEntry[] }).hosts)
+      : []
 
     let controlHostId: HostId = cfg.controlEnvironment || 'local'
-    let cliBots: RawBot[] = Array.isArray((localBotsRes as { bots?: unknown })?.bots)
-      ? ((localBotsRes as { bots: RawBot[] }).bots)
+    const botListObj = (localBotsRes && typeof localBotsRes === 'object' ? localBotsRes : {}) as {
+      bots?: RawBot[]
+      clients?: RawBotClient[]
+      unreachable?: string[]
+    }
+    let cliBots: RawBot[] = Array.isArray(botListObj.bots) ? [...botListObj.bots] : []
+    const botClients: RawBotClient[] = Array.isArray(botListObj.clients) ? botListObj.clients : []
+    const unreachableClients: string[] = Array.isArray(botListObj.unreachable)
+      ? botListObj.unreachable.map((u) => String(u)).filter(Boolean)
       : []
+
+    for (const cl of botClients) {
+      if (!Array.isArray(cl.bots)) continue
+      for (const cb of cl.bots) {
+        cliBots.push({ ...cb, server: cb.server || cl.name || undefined })
+      }
+    }
 
     if (!cfg.controlEnvironment && cliBots.length === 0 && rawEnvs.length > 0) {
       const envProbes = await Promise.all(
@@ -383,10 +416,16 @@ export class CyberHq3dRuntime {
 
     const dispatchesById = new Map<string, RawBotDispatch>()
     const dispatchesByWorkspace = new Map<string, RawBotDispatch>()
+    const activeDispatchesByBot = new Map<string, RawBotDispatch[]>()
     const ingestDispatch = (d: RawBotDispatch) => {
       if (!d?.bot) return
       if (d.dispatchId) dispatchesById.set(d.dispatchId, d)
       if (d.workspace) dispatchesByWorkspace.set(d.workspace, d)
+      if (isBotTurnActiveState(d.state)) {
+        const list = activeDispatchesByBot.get(d.bot) || []
+        list.push(d)
+        activeDispatchesByBot.set(d.bot, list)
+      }
     }
 
     const rawNeedsYouEntries: Array<{ raw: RawNeedsYouItem; host: HostId; fallbackBot?: string }> = []
@@ -420,7 +459,7 @@ export class CyberHq3dRuntime {
       }
     })
 
-    // Build Host nodes (local + paired remote environments)
+    // Build Host nodes (local + paired environments + SSH targets + connected clients + Rex hosts)
     const hosts: HostNodeInfo[] = []
     const [discoveredRexHosts, localRex] =
       cfg.rexIntegration === 'off'
@@ -455,74 +494,114 @@ export class CyberHq3dRuntime {
       { hostId: 'local', workers: localWorkersRaw, ps: localPs }
     ]
 
-    await Promise.all(
-      rawEnvs.map(async (env) => {
-        const envName = env.name || env.id || ''
-        if (!envName) return
-        const endpointHost = extractEndpointHost(env.endpoints?.[0]?.endpoint)
-        const sshTarget = cfg.sshTargets[envName] || cfg.sshTargets[envName.toLowerCase()] || ''
-        const relay = cfg.hubRelays[envName] || cfg.hubRelays[envName.toLowerCase()] || null
-        const matchedRex = rexHostByLabel.get(envName.toLowerCase()) || null
-        const [wRes, psRes, relaySnap, sshMetrics, remoteRex] = await Promise.all([
-          this.cli(['orchestration', 'worker-list', '--environment', envName, '--json']),
-          this.cli(['worktree', 'ps', '--environment', envName, '--since', '7d', '--json']),
-          relay ? fetchHubRelaySnapshot(relay.baseUrl, relay.token) : Promise.resolve(null),
-          sshTarget ? collectRemoteMetrics(sshTarget) : Promise.resolve(null),
-          cfg.rexIntegration === 'off'
-            ? Promise.resolve(null)
-            : collectHostRexTelemetry({
-                hostId: envName,
-                isLocal: false,
-                rexHostLabel: matchedRex?.label || envName,
-                sshTarget: sshTarget || null,
-                endpointHost: matchedRex?.endpointHost || endpointHost,
-                rexBin
-              })
-        ])
-        if (relaySnap?.host?.dispatches) {
-          for (const d of relaySnap.host.dispatches) ingestDispatch(d)
-        }
-        if (relaySnap?.host?.needsYou) {
-          for (const ny of relaySnap.host.needsYou) rawNeedsYouEntries.push({ raw: ny, host: envName })
-        }
-        const workers = Array.isArray((wRes as { workers?: unknown })?.workers)
-          ? ((wRes as { workers: RawWorker[] }).workers)
-          : []
-        const ps = Array.isArray((psRes as { worktrees?: unknown })?.worktrees)
-          ? ((psRes as { worktrees: RawWorktreePs[] }).worktrees)
-          : relaySnap?.host?.worktrees || []
-        const metrics = relaySnap?.host?.metrics ?? sshMetrics
-        const online = Boolean(wRes !== null || psRes !== null || relaySnap !== null || metrics !== null)
-        hosts.push({
-          id: envName,
-          label: envName,
-          role: controlHostId === envName ? 'Control Plane + Compute' : 'Paired Compute Host',
-          endpoint: endpointHost || sshTarget || envName,
-          online,
-          isControlPlane: controlHostId === envName,
-          activeWorkers: 0,
-          totalWorkspaces: ps.length,
-          specs: metrics
-            ? `${metrics.cores || '?'} cores · ${metrics.ramTotalGb || '?'} GiB RAM${metrics.gpu ? ` · ${metrics.gpu.name}` : ''}`
+    const hostDescriptors = discoverHostDescriptors({
+      localHostname: os.hostname() || '',
+      rawEnvs,
+      rawHosts: rawHostEntries,
+      botClients,
+      unreachableClients,
+      discoveredRexHosts,
+      sshTargets: cfg.sshTargets,
+      hubRelays: cfg.hubRelays
+    })
+
+    await mapConcurrentBounded(hostDescriptors, 6, async (desc) => {
+      const matchedRex = rexHostByLabel.get(desc.rexHostLabel.toLowerCase()) || rexHostByLabel.get(desc.id.toLowerCase()) || null
+      const [wRes, psRes, relaySnap, sshMetrics, remoteRex] = await Promise.all([
+        desc.canQueryEnvCli
+          ? this.cli(['orchestration', 'worker-list', '--environment', desc.id, '--json'])
+          : Promise.resolve(null),
+        desc.canQueryEnvCli
+          ? this.cli(['worktree', 'ps', '--environment', desc.id, '--since', '7d', '--json'])
+          : Promise.resolve(null),
+        desc.relay ? fetchHubRelaySnapshot(desc.relay.baseUrl, desc.relay.token) : Promise.resolve(null),
+        desc.sshTarget ? collectRemoteMetrics(desc.sshTarget) : Promise.resolve(null),
+        cfg.rexIntegration === 'off'
+          ? Promise.resolve(null)
+          : collectHostRexTelemetry({
+              hostId: desc.id,
+              isLocal: false,
+              rexHostLabel: matchedRex?.label || desc.rexHostLabel,
+              sshTarget: desc.sshTarget || null,
+              endpointHost: matchedRex?.endpointHost || desc.endpointHost,
+              rexBin
+            })
+      ])
+      if (relaySnap?.host?.dispatches) {
+        for (const d of relaySnap.host.dispatches) ingestDispatch(d)
+      }
+      if (relaySnap?.host?.needsYou) {
+        for (const ny of relaySnap.host.needsYou) rawNeedsYouEntries.push({ raw: ny, host: desc.id })
+      }
+      const workers = Array.isArray((wRes as { workers?: unknown })?.workers)
+        ? ((wRes as { workers: RawWorker[] }).workers)
+        : []
+      const ps = Array.isArray((psRes as { worktrees?: unknown })?.worktrees)
+        ? ((psRes as { worktrees: RawWorktreePs[] }).worktrees)
+        : relaySnap?.host?.worktrees || []
+      const metrics = relaySnap?.host?.metrics ?? sshMetrics
+      const online =
+        desc.hintedOnline === false && wRes === null && psRes === null && relaySnap === null && metrics === null && !remoteRex?.available
+          ? false
+          : Boolean(
+              wRes !== null ||
+                psRes !== null ||
+                relaySnap !== null ||
+                metrics !== null ||
+                remoteRex?.available ||
+                desc.hintedOnline === true
+            )
+      const roleLabel =
+        controlHostId === desc.id
+          ? 'Control Plane + Compute'
+          : desc.kind === 'ssh'
+            ? 'SSH Compute Host'
+            : desc.kind === 'client'
+              ? 'Paired Orca Client'
+              : 'Paired Compute Host'
+      hosts.push({
+        id: desc.id,
+        label: desc.label,
+        role: roleLabel,
+        endpoint: desc.endpointHost || desc.sshTarget || desc.id,
+        online,
+        isControlPlane: controlHostId === desc.id,
+        activeWorkers: 0,
+        totalWorkspaces: ps.length,
+        specs: metrics
+          ? `${metrics.cores || '?'} cores · ${metrics.ramTotalGb || '?'} GiB RAM${metrics.gpu ? ` · ${metrics.gpu.name}` : ''}`
+          : desc.platform
+            ? `${desc.platform} · ${online ? 'Connected' : 'Offline'}`
             : online
-              ? 'Paired Orca Host'
+              ? roleLabel
               : 'Offline',
-          metrics,
-          rex: relaySnap?.host?.rex ?? remoteRex
-        })
-        remoteRawWorkers.push({ hostId: envName, workers, ps })
+        metrics,
+        rex: relaySnap?.host?.rex ?? remoteRex
       })
-    )
+      remoteRawWorkers.push({ hostId: desc.id, workers, ps })
+    })
 
     // Build initial Bot nodes
     let bots: BotNodeInfo[] = [...mergedBotsMap.entries()].map(([name, rec]) => {
       const id = rec.cli?.id || rec.fs?.botId || name
-      const dirName = rec.fs?.dirName || name
+      const dirName = rec.fs?.dirName || rec.cli?.dirName || name
       const role = inferBotRole(name, rec.cli?.purpose || rec.fs?.purpose || '')
       const override = this.botModelOverrides.get(id) || this.botModelOverrides.get(name)
       const blueprintId = override?.blueprintId && isValidBlueprintId(override.blueprintId)
         ? override.blueprintId
         : defaultBlueprintForRole(role, this.themeMode)
+      const cliWorking =
+        isBotTurnActiveState(rec.cli?.status) ||
+        isBotTurnActiveState(rec.cli?.state) ||
+        rec.cli?.working === true ||
+        rec.cli?.active === true
+      const state: BotNodeInfo['state'] = rec.cli?.paused || rec.cli?.status === 'paused'
+        ? 'paused'
+        : cliWorking
+          ? 'working'
+          : rec.cli?.status === 'unread'
+            ? 'unread'
+            : 'idle'
       return {
         id,
         dirName,
@@ -535,7 +614,7 @@ export class CyberHq3dRuntime {
         primaryHost: rec.cli?.server || controlHostId,
         targetHosts: [],
         agent: rec.cli?.agent || rec.fs?.agent || 'codex',
-        state: rec.cli?.paused ? 'paused' : rec.cli?.status === 'working' ? 'working' : rec.cli?.status === 'paused' ? 'paused' : 'idle',
+        state,
         chatsCount: Number(rec.cli?.chats?.count ?? rec.cli?.chatsCount ?? 0),
         workspaceId: rec.cli?.workspaceId || null,
         workspacePath: rec.cli?.workspacePath || null,
@@ -572,13 +651,21 @@ export class CyberHq3dRuntime {
     })
 
     const botsByName = new Map(bots.map((b) => [b.name, { id: b.id, workspacePath: b.workspacePath, workspaceId: b.workspaceId }]))
+    const rexBlocksBySessionOrPath: Array<{ hostId: HostId; block: NonNullable<HostNodeInfo['rex']>['blocks'] extends Array<infer U> | undefined ? U : never }> = []
+    for (const h of hosts) {
+      for (const blk of h.rex?.blocks || []) {
+        rexBlocksBySessionOrPath.push({ hostId: h.id, block: blk })
+      }
+    }
 
     // Build Workers with strict attribution
     const workers: WorkerNodeInfo[] = []
+    const allWorktrees: RawWorktreePs[] = []
     const now = Date.now()
     for (const bundle of remoteRawWorkers) {
       const psByWs = new Map<string, RawWorktreePs>()
       for (const p of bundle.ps) {
+        allWorktrees.push(p)
         if (p.worktreeId) psByWs.set(p.worktreeId, p)
         if (p.workspaceId) psByWs.set(p.workspaceId, p)
         if (p.path) psByWs.set(p.path, p)
@@ -593,10 +680,19 @@ export class CyberHq3dRuntime {
         const botNode = attr.botName ? bots.find((b) => b.name === attr.botName) : undefined
         const wsKey = rw.workspaceId || rw.workspace || rw.workspacePath || ''
         const ps = wsKey ? psByWs.get(wsKey) : undefined
+        const psAct = ps ? extractWorktreeAgentActivity(ps) : null
         const agentRow = ps?.agents?.[0]
         const state = normalizeWorkerState(rw.state || agentRow?.state, rw.liveness)
-        const lastActivityAt = parseTimestampMs(rw.lastActivityAt ?? agentRow?.lastActivityAt ?? ps?.lastActivityAt)
+        const lastActivityAt = parseTimestampMs(
+          rw.lastActivityAt ?? agentRow?.updatedAt ?? agentRow?.stateStartedAt ?? agentRow?.lastActivityAt ?? ps?.lastActivityAt
+        )
         const id = rw.id || rw.dispatchId || `${bundle.hostId}:${wsKey || workers.length}`
+        const wsPath = rw.workspacePath || rw.workspace || ps?.path || ''
+        const matchedRexBlk = rexBlocksBySessionOrPath.find(
+          (r) =>
+            (rw.sessionId && r.block.sessionId === rw.sessionId) ||
+            (wsPath && r.block.cwd && r.block.cwd.startsWith(wsPath))
+        )?.block
         workers.push({
           id,
           title: rw.title || ps?.displayName || ps?.title || rw.branch || 'Worker',
@@ -604,19 +700,22 @@ export class CyberHq3dRuntime {
           bot: attr.botName,
           parentBotWorkspaceId: attr.parentBotWorkspaceId,
           squadId: botNode?.squadId || 'squad-command',
-          agent: rw.agent || agentRow?.agent || 'codex',
+          agent: rw.agent || psAct?.agent || agentRow?.agent || 'codex',
           state,
           branch: rw.branch || ps?.branch || null,
           workspaceId: rw.workspaceId || ps?.worktreeId || null,
-          workspacePath: rw.workspacePath || rw.workspace || ps?.path || '',
-          sessionId: rw.sessionId || agentRow?.sessionId || null,
+          workspacePath: wsPath,
+          sessionId: rw.sessionId || agentRow?.orcaSessionId || agentRow?.sessionId || null,
           terminalId: rw.terminalId || rw.terminal || agentRow?.terminalId || null,
           dispatchId: rw.dispatchId || null,
-          sessionTitle: agentRow?.title || ps?.comment || null,
-          activeToolName: agentRow?.toolName || null,
+          sessionTitle: psAct?.title || agentRow?.taskTitle || agentRow?.title || ps?.comment || null,
+          activeToolName: psAct?.toolName || agentRow?.toolName || null,
           lastActivityAt,
-          progressPct: null,
-          stalled: isWorkerStalled(state, lastActivityAt, now)
+          progressPct: typeof matchedRexBlk?.oscProgress === 'number' ? matchedRexBlk.oscProgress : null,
+          stalled: isWorkerStalled(state, lastActivityAt, now),
+          rexBlockId: matchedRexBlk?.blockId ?? null,
+          rexSessionId: matchedRexBlk?.sessionId ?? null,
+          rexOscState: matchedRexBlk?.oscState ?? null
         })
       }
     }
@@ -655,18 +754,72 @@ export class CyberHq3dRuntime {
       })
     }
 
-    // Update host & bot live counts
+    const hostAgentsList = Array.isArray((hostAgentsRes as { agents?: unknown })?.agents)
+      ? ((hostAgentsRes as { agents: Array<Record<string, unknown>> }).agents)
+      : []
+
+    // Update host & bot live counts (including Home Chat / worktree ps / dispatch / Rex / host agent activity)
     for (const h of hosts) {
       h.activeWorkers = workers.filter((w) => w.host === h.id && (w.state === 'working' || w.state === 'permission')).length
     }
     for (const b of bots) {
       const ownWorkers = workers.filter((w) => w.bot === b.name)
       const activeW = ownWorkers.filter((w) => w.state === 'working' || w.state === 'permission')
-      b.activeDispatchCount = activeW.length
-      if (activeW.length > 0) b.state = 'working'
+      const activeDispatches = activeDispatchesByBot.get(b.name) || []
+      const botDirSuffix = `/.orca/bots/${b.dirName}`
+      const matchedPs = allWorktrees.filter(
+        (p) =>
+          p.bot === b.name ||
+          p.bot === b.dirName ||
+          p.bot === b.id ||
+          (b.workspaceId &&
+            (p.worktreeId === b.workspaceId ||
+              p.workspaceId === b.workspaceId ||
+              p.crossStoreParent?.parent?.workspaceKey === b.workspaceId)) ||
+          (b.workspacePath && p.path === b.workspacePath) ||
+          (p.botHome && (p.displayName === b.name || p.title === b.name)) ||
+          (p.path && (p.path.endsWith(botDirSuffix) || p.path.includes(`${botDirSuffix}/`)))
+      )
+      const activePsInfo = matchedPs.map((p) => extractWorktreeAgentActivity(p)).find((a) => a.active || a.blocked)
+      const matchedRexWorking = rexBlocksBySessionOrPath.find(
+        (r) =>
+          r.block.oscState === 'working' &&
+          (r.block.matchedBotName === b.name ||
+            (b.workspacePath && r.block.cwd && r.block.cwd.startsWith(b.workspacePath)) ||
+            (r.block.cwd && (r.block.cwd.endsWith(botDirSuffix) || r.block.cwd.includes(`${botDirSuffix}/`))) ||
+            (r.block.sessionLabel && r.block.sessionLabel.toLowerCase().includes(b.name.toLowerCase())))
+      )?.block
+      const hostAgentActive = hostAgentsList.find((ha) => {
+        const title = String(ha.title || '')
+        const st = String(ha.state || '')
+        return isBotTurnActiveState(st) && title.toLowerCase() === b.name.toLowerCase()
+      })
+
+      b.activeDispatchCount = Math.max(activeW.length, activeDispatches.length)
+      if (activeW.length > 0 || activeDispatches.length > 0 || activePsInfo?.active || matchedRexWorking || hostAgentActive) {
+        b.state = 'working'
+      }
       b.targetHosts = [...new Set(ownWorkers.map((w) => w.host))]
-      b.activeSessionTitle = activeW[0]?.sessionTitle || activeW[0]?.title || null
-      b.activeToolName = activeW[0]?.activeToolName || null
+      b.activeSessionTitle =
+        activeW[0]?.sessionTitle ||
+        activeW[0]?.title ||
+        activeDispatches[0]?.title ||
+        activePsInfo?.title ||
+        matchedRexWorking?.oscTitle ||
+        (hostAgentActive && typeof (hostAgentActive.task as { title?: unknown } | undefined)?.title === 'string'
+          ? String((hostAgentActive.task as { title: string }).title)
+          : null) ||
+        null
+      b.activeToolName = activeW[0]?.activeToolName || activePsInfo?.toolName || null
+      b.lastActivityAt =
+        activeW[0]?.lastActivityAt ||
+        activePsInfo?.lastActivityAt ||
+        parseTimestampMs(activeDispatches[0]?.startedAt) ||
+        null
+      b.progressPct =
+        activeW[0]?.progressPct ??
+        (typeof matchedRexWorking?.oscProgress === 'number' ? matchedRexWorking.oscProgress : null)
+
       const ownNy = needsYou.filter((ny) => ny.bot === b.name)
       b.needsYouCount = ownNy.length
       b.needsYouSummary = ownNy[0]?.title || null
@@ -709,6 +862,7 @@ export class CyberHq3dRuntime {
       rsiEval,
       knowledgeOrbit,
       blueprints: SCULTA_BLUEPRINTS,
+      studioPresets: SCULTA_STUDIO_PRESETS,
       customModels: [...this.customModels.values()].map((m) => ({
         key: m.key,
         name: m.name,
@@ -804,30 +958,40 @@ export class CyberHq3dRuntime {
           customModelKey: typeof body.customModelKey === 'string' ? body.customModelKey : undefined,
           colorHex: typeof body.colorHex === 'string' ? body.colorHex : undefined
         })
+        const includeDiagnostics = body.includeDiagnostics === true
         return {
           ok: true,
           glbBase64: Buffer.from(res.glb).toString('base64'),
-          invariants: res.invariants,
-          diagnostics: res.diagnostics,
-          durationMs: res.durationMs,
           sha256: res.sha256,
-          cached: res.cached
+          cached: res.cached,
+          ...(includeDiagnostics
+            ? { invariants: res.invariants, diagnostics: res.diagnostics, durationMs: res.durationMs }
+            : {})
         }
       }
       case 'hq3d.getBlueprintSource': {
         const customKey = typeof body.customModelKey === 'string' ? body.customModelKey : ''
         if (customKey && this.customModels.has(customKey)) {
           const m = this.customModels.get(customKey)!
-          return { ok: true, code: m.code, name: m.name }
+          return { ok: true, code: m.code, name: m.name, unit: 'm' }
         }
-        const rawBp = typeof body.blueprintId === 'string' ? body.blueprintId : ''
+        const presetId = typeof body.presetId === 'string' ? body.presetId.trim() : ''
+        if (presetId) {
+          const showcaseCode = renderShowcasePresetScript(presetId)
+          if (showcaseCode) {
+            const presetMeta = SCULTA_STUDIO_PRESETS.find((p) => p.id === presetId)
+            return { ok: true, code: showcaseCode, name: presetMeta?.name || presetId, unit: presetMeta?.unit || 'mm' }
+          }
+        }
+        const rawBp = typeof body.blueprintId === 'string' ? body.blueprintId : presetId
         const bpId: BlueprintId = isValidBlueprintId(rawBp) ? rawBp : 'gundam-command'
         const colorHex = typeof body.colorHex === 'string' ? body.colorHex : undefined
-        return { ok: true, code: renderBlueprintScript(bpId, colorHex), name: bpId }
+        return { ok: true, code: renderBlueprintScript(bpId, colorHex), name: bpId, unit: 'm' }
       }
       case 'hq3d.compileSculta': {
         const code = typeof body.code === 'string' ? body.code : ''
         const strict = body.strict !== false
+        const unit = body.unit ? normalizeScultaUnit(String(body.unit)) : undefined
         const assignTarget = body.assignTarget as { kind?: unknown; id?: unknown } | undefined
         if (assignTarget !== undefined && assignTarget !== null) {
           const tKind = assignTarget.kind
@@ -841,7 +1005,7 @@ export class CyberHq3dRuntime {
           }
         }
         try {
-          const compiled = await this.sculta.compileScriptToGlb(code, { strict, name: 'forge-custom' })
+          const compiled = await this.sculta.compileScriptToGlb(code, { strict, unit, name: 'forge-custom' })
           let modelKey: string | undefined
           if (assignTarget?.kind && typeof assignTarget?.id === 'string' && assignTarget.id.trim()) {
             const targetId = assignTarget.id.trim()
@@ -876,6 +1040,7 @@ export class CyberHq3dRuntime {
             ok: true,
             glbBase64: Buffer.from(compiled.glb).toString('base64'),
             invariants: compiled.invariants,
+            parts: compiled.parts,
             diagnostics: compiled.diagnostics,
             durationMs: compiled.durationMs,
             sha256: compiled.sha256,
@@ -889,10 +1054,12 @@ export class CyberHq3dRuntime {
       case 'hq3d.exportSculta': {
         const code = typeof body.code === 'string' ? body.code : ''
         const format = (typeof body.format === 'string' ? body.format : 'glb') as ScultaExportFormat
+        const unit = body.unit ? normalizeScultaUnit(String(body.unit)) : undefined
         try {
           const out = await this.sculta.exportCustomModel(code, format, {
             strict: body.strict !== false,
-            size: typeof body.size === 'number' ? body.size : 512,
+            unit,
+            size: typeof body.size === 'number' ? body.size : 768,
             view: typeof body.view === 'string' ? body.view : 'quad'
           })
           return {
@@ -907,6 +1074,13 @@ export class CyberHq3dRuntime {
         } catch (err: unknown) {
           return { ok: false, format, error: err instanceof Error ? err.message : String(err) }
         }
+      }
+      case 'hq3d.studioAction': {
+        return await this.sculta.runStudioAction(body as unknown as ScultaStudioActionInput)
+      }
+      case 'hq3d.studioSpec': {
+        const topic = typeof body.topic === 'string' ? body.topic : 'core'
+        return await this.sculta.getSpec(topic)
       }
       case 'hq3d.getBotDetail': {
         const snap = this.latestSnapshot ?? (await this.refreshSnapshot())
@@ -1301,6 +1475,8 @@ export class CyberHq3dRuntime {
         '/api/sculta/source': 'hq3d.getBlueprintSource',
         '/api/sculta/compile': 'hq3d.compileSculta',
         '/api/sculta/export': 'hq3d.exportSculta',
+        '/api/sculta/studio': 'hq3d.studioAction',
+        '/api/sculta/spec': 'hq3d.studioSpec',
         '/api/bot-detail': 'hq3d.getBotDetail',
         '/api/bot/soul': 'hq3d.updateBotSoul',
         '/api/bot/send': 'hq3d.sendBotMessage',
@@ -1345,7 +1521,17 @@ export class CyberHq3dRuntime {
     await this.loadPersistedState()
     const cfg = await this.readSettings()
     await this.startWallServer(cfg.wallPort)
-    await this.refreshSnapshot()
+    // Pre-warm Sculta WASM engine & core blueprints concurrently with initial fleet telemetry sweep
+    const warmSculta = this.sculta
+      .getEngine()
+      .then(() =>
+        Promise.all([
+          this.getModelGlbBytes({ blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' }).catch(() => null),
+          this.getModelGlbBytes({ blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' }).catch(() => null)
+        ])
+      )
+      .catch(() => null)
+    await Promise.all([warmSculta, this.refreshSnapshot()])
     this.pollTimer = setInterval(() => {
       if (!this.disposed) void this.refreshSnapshot().catch(() => undefined)
     }, cfg.pollIntervalSec * 1000)
@@ -1365,6 +1551,7 @@ export class CyberHq3dRuntime {
       }
     }
     this.sseClients.clear()
+    this.sculta.dispose()
     if (this.wallServer) {
       await new Promise<void>((resolve) => this.wallServer!.close(() => resolve()))
       this.wallServer = null
@@ -1381,6 +1568,8 @@ const RPC_METHODS = [
   'hq3d.getBlueprintSource',
   'hq3d.compileSculta',
   'hq3d.exportSculta',
+  'hq3d.studioAction',
+  'hq3d.studioSpec',
   'hq3d.getBotDetail',
   'hq3d.updateBotSoul',
   'hq3d.sendBotMessage',

@@ -43,12 +43,33 @@ export interface RawEnv {
   name?: string
   runtimeId?: string
   status?: string
+  connected?: boolean
+  online?: boolean
   endpoints?: Array<{ endpoint?: string | null }>
+}
+
+export interface RawHostEntry {
+  kind?: string
+  id?: string
+  name?: string
+  selector?: string
+  machineName?: string
+  platform?: string
+  connected?: boolean
+  status?: string
+  endpoint?: string
+}
+
+export interface RawBotClient {
+  name?: string
+  onClient?: string
+  bots?: RawBot[]
 }
 
 export interface RawBot {
   id?: string
   name?: string
+  dirName?: string
   agent?: string
   paused?: boolean
   specialty?: string
@@ -58,6 +79,9 @@ export interface RawBot {
   chats?: { count?: number }
   chatsCount?: number
   status?: string
+  state?: string
+  active?: boolean
+  working?: boolean
   environment?: string
   server?: string
 }
@@ -65,6 +89,7 @@ export interface RawBot {
 export interface RawWorktreePs {
   worktreeId?: string
   workspaceId?: string
+  hostId?: string
   path?: string
   branch?: string
   displayName?: string
@@ -72,16 +97,31 @@ export interface RawWorktreePs {
   bot?: string
   botHome?: boolean
   comment?: string
+  status?: string
+  sidebarStatus?: string
   linkedPR?: unknown
   lastActivityAt?: number | string | null
+  crossStoreParent?: {
+    parent?: {
+      workspaceKey?: string
+      botOwned?: boolean
+    } | null
+  } | null
   agents?: Array<{
     id?: string
     agent?: string
+    agentType?: string
     state?: string
     title?: string
+    taskTitle?: string
+    displayName?: string
+    conversationName?: string
     toolName?: string
     terminalId?: string
     sessionId?: string
+    orcaSessionId?: string
+    stateStartedAt?: number | string | null
+    updatedAt?: number | string | null
     lastActivityAt?: number | string | null
   }>
 }
@@ -676,12 +716,12 @@ export async function collectHostRexTelemetry(params: {
   }
 
   const t0 = performance.now()
-  const [whoamiRaw, lsRaw, clientsRaw] = await Promise.all([
+  const [whoamiRaw, lsRaw] = await Promise.all([
     runRexJson(['whoami', '--json']),
-    runRexJson(['ls', '--json']),
-    runRexJson(['client', 'ls', '--json'])
+    runRexJson(['ls', '--json'])
   ])
   if (!lsRaw && !whoamiRaw) return null
+  const clientsRaw = await runRexJson(['client', 'ls', '--json'], 1500)
   const latencyMs = Math.max(1, Math.round(performance.now() - t0))
 
   const whoami = (whoamiRaw && typeof whoamiRaw === 'object' ? whoamiRaw : {}) as Record<string, unknown>
@@ -1030,6 +1070,303 @@ export function parseTimestampMs(val: number | string | null | undefined): numbe
 }
 
 const STALL_THRESHOLD_MS = 30 * 60 * 1000
+
+export interface DiscoveredHostDescriptor {
+  id: string
+  label: string
+  kind: 'environment' | 'ssh' | 'client' | 'rex' | 'config'
+  canQueryEnvCli: boolean
+  sshTarget: string
+  endpointHost: string | null
+  rexHostLabel: string
+  relay: { baseUrl: string; token: string } | null
+  hintedOnline: boolean | null
+  platform?: string | null
+}
+
+function normalizeHostKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^ssh:/, '')
+    .replace(/\.local$/, '')
+    .replace(/\.tail[a-z0-9-]*\.ts\.net$/, '')
+}
+
+export function discoverHostDescriptors(params: {
+  localHostname: string
+  rawEnvs: RawEnv[]
+  rawHosts: RawHostEntry[]
+  botClients?: RawBotClient[]
+  unreachableClients?: string[]
+  discoveredRexHosts: RexDiscoveredHost[]
+  sshTargets: Record<string, string>
+  hubRelays: Record<string, { baseUrl: string; token: string }>
+}): DiscoveredHostDescriptor[] {
+  const localAliases = new Set<string>(['local', 'localhost', '127.0.0.1'])
+  if (params.localHostname) {
+    const lh = normalizeHostKey(params.localHostname)
+    if (lh) {
+      localAliases.add(lh)
+      localAliases.add(lh.split('.')[0] || lh)
+    }
+  }
+  for (const h of params.rawHosts) {
+    if (h.kind === 'local') {
+      if (h.machineName) localAliases.add(normalizeHostKey(h.machineName))
+      if (h.name && h.name !== 'this machine') localAliases.add(normalizeHostKey(h.name))
+    }
+  }
+
+  const byNormKey = new Map<string, DiscoveredHostDescriptor>()
+  const lookupMap = (map: Record<string, string>, candidates: string[]): string => {
+    for (const c of candidates) {
+      if (!c) continue
+      if (map[c]) return map[c]
+      const lc = c.toLowerCase()
+      if (map[lc]) return map[lc]
+      const nk = normalizeHostKey(c)
+      for (const [k, v] of Object.entries(map)) {
+        if (normalizeHostKey(k) === nk) return v
+      }
+    }
+    return ''
+  }
+  const lookupRelay = (candidates: string[]): { baseUrl: string; token: string } | null => {
+    for (const c of candidates) {
+      if (!c) continue
+      if (params.hubRelays[c]) return params.hubRelays[c]
+      const lc = c.toLowerCase()
+      if (params.hubRelays[lc]) return params.hubRelays[lc]
+      const nk = normalizeHostKey(c)
+      for (const [k, v] of Object.entries(params.hubRelays)) {
+        if (normalizeHostKey(k) === nk) return v
+      }
+    }
+    return null
+  }
+
+  const upsert = (cand: {
+    id: string
+    label?: string
+    kind: DiscoveredHostDescriptor['kind']
+    canQueryEnvCli?: boolean
+    sshTarget?: string
+    endpointHost?: string | null
+    rexHostLabel?: string
+    hintedOnline?: boolean | null
+    platform?: string | null
+    aliases?: string[]
+  }) => {
+    const rawId = cand.id.trim()
+    if (!rawId) return
+    const norm = normalizeHostKey(rawId)
+    const labelNorm = cand.label ? normalizeHostKey(cand.label) : norm
+    if (localAliases.has(norm) || localAliases.has(labelNorm)) return
+
+    let existing = byNormKey.get(norm) || byNormKey.get(labelNorm)
+    if (!existing && cand.aliases) {
+      for (const a of cand.aliases) {
+        const hit = byNormKey.get(normalizeHostKey(a))
+        if (hit) {
+          existing = hit
+          break
+        }
+      }
+    }
+    const candidates = [rawId, cand.label || '', ...(cand.aliases || [])]
+    const ssh = cand.sshTarget || lookupMap(params.sshTargets, candidates)
+    const relay = lookupRelay(candidates)
+
+    if (existing) {
+      if (cand.canQueryEnvCli) existing.canQueryEnvCli = true
+      if (!existing.endpointHost && cand.endpointHost) existing.endpointHost = cand.endpointHost
+      if (!existing.sshTarget && ssh) existing.sshTarget = ssh
+      if (!existing.relay && relay) existing.relay = relay
+      if (!existing.platform && cand.platform) existing.platform = cand.platform
+      if (cand.rexHostLabel) existing.rexHostLabel = cand.rexHostLabel
+      if (cand.hintedOnline !== undefined && cand.hintedOnline !== null) {
+        existing.hintedOnline = existing.hintedOnline === true ? true : cand.hintedOnline
+      }
+      if (cand.label && existing.label === existing.id && cand.label !== rawId) {
+        existing.label = cand.label
+      }
+      return
+    }
+
+    const entry: DiscoveredHostDescriptor = {
+      id: rawId,
+      label: (cand.label || rawId).trim(),
+      kind: cand.kind,
+      canQueryEnvCli: Boolean(cand.canQueryEnvCli),
+      sshTarget: ssh,
+      endpointHost: cand.endpointHost || null,
+      rexHostLabel: cand.rexHostLabel || cand.label || rawId,
+      relay,
+      hintedOnline: cand.hintedOnline ?? null,
+      platform: cand.platform || null
+    }
+    byNormKey.set(norm, entry)
+    if (labelNorm && labelNorm !== norm) byNormKey.set(labelNorm, entry)
+    if (cand.aliases) {
+      for (const a of cand.aliases) {
+        const an = normalizeHostKey(a)
+        if (an && !localAliases.has(an)) byNormKey.set(an, entry)
+      }
+    }
+  }
+
+  for (const env of params.rawEnvs) {
+    const envName = (env.name || env.id || '').trim()
+    if (!envName) continue
+    const st = String(env.status || '').toLowerCase()
+    const hintedOnline =
+      typeof env.online === 'boolean'
+        ? env.online
+        : typeof env.connected === 'boolean'
+          ? env.connected
+          : st === 'connected' || st === 'ready' || st === 'online'
+            ? true
+            : st === 'disconnected' || st === 'offline'
+              ? false
+              : null
+    upsert({
+      id: envName,
+      label: env.name || envName,
+      kind: 'environment',
+      canQueryEnvCli: true,
+      endpointHost: extractEndpointHost(env.endpoints?.[0]?.endpoint),
+      hintedOnline,
+      aliases: env.id && env.id !== envName ? [env.id] : undefined
+    })
+  }
+
+  for (const h of params.rawHosts) {
+    if (h.kind === 'local') continue
+    const rawName = (h.name || h.machineName || h.id || '').trim()
+    if (!rawName) continue
+    const isPairedEnv = h.kind === 'paired' || h.kind === 'environment' || String(h.selector || '').includes('--environment')
+    const isSsh = h.kind === 'ssh' || String(h.selector || '').includes('ssh:')
+    const sshId = isSsh ? (h.machineName || h.name || (h.id || '').replace(/^ssh:/, '')) : ''
+    const st = String(h.status || '').toLowerCase()
+    const hintedOnline =
+      typeof h.connected === 'boolean'
+        ? h.connected
+        : st === 'connected' || st === 'ready' || st === 'online'
+          ? true
+          : null
+    upsert({
+      id: isPairedEnv ? (h.name || h.id || rawName) : rawName,
+      label: h.name || h.machineName || rawName,
+      kind: isPairedEnv ? 'environment' : 'ssh',
+      canQueryEnvCli: isPairedEnv,
+      sshTarget: isSsh && isValidSshTarget(sshId) ? sshId : '',
+      endpointHost: extractEndpointHost(h.endpoint) || (h.machineName && isValidEndpointHost(h.machineName) ? h.machineName : null),
+      hintedOnline,
+      platform: h.platform && h.platform !== 'unknown' ? h.platform : null,
+      aliases: [h.id || '', h.machineName || '', h.name || ''].filter(Boolean)
+    })
+  }
+
+  for (const c of params.botClients || []) {
+    const cname = (c.name || '').trim()
+    if (!cname) continue
+    upsert({
+      id: cname,
+      label: cname,
+      kind: 'client',
+      canQueryEnvCli: false,
+      hintedOnline: true,
+      aliases: c.onClient ? [c.onClient] : undefined
+    })
+  }
+
+  for (const uc of params.unreachableClients || []) {
+    const uname = String(uc || '').trim()
+    if (!uname) continue
+    upsert({
+      id: uname,
+      label: uname,
+      kind: 'client',
+      canQueryEnvCli: false,
+      hintedOnline: false
+    })
+  }
+
+  for (const rh of params.discoveredRexHosts) {
+    upsert({
+      id: rh.label,
+      label: rh.label,
+      kind: 'rex',
+      canQueryEnvCli: false,
+      endpointHost: rh.endpointHost,
+      rexHostLabel: rh.label,
+      hintedOnline: true
+    })
+  }
+
+  for (const [key, sshTarget] of Object.entries(params.sshTargets)) {
+    upsert({
+      id: key,
+      label: key,
+      kind: 'config',
+      canQueryEnvCli: false,
+      sshTarget
+    })
+  }
+
+  for (const [key] of Object.entries(params.hubRelays)) {
+    upsert({
+      id: key,
+      label: key,
+      kind: 'config',
+      canQueryEnvCli: false
+    })
+  }
+
+  // Deduplicate map aliases back to unique entries in insertion order
+  return [...new Set(byNormKey.values())]
+}
+
+export function isBotTurnActiveState(raw: string | null | undefined): boolean {
+  const s = String(raw || '').toLowerCase().trim()
+  return s === 'working' || s === 'running' || s === 'active' || s === 'busy' || s === 'in_progress' || s === 'started'
+}
+
+export function extractWorktreeAgentActivity(ps: RawWorktreePs): {
+  active: boolean
+  blocked: boolean
+  title: string | null
+  toolName: string | null
+  agent: string | null
+  lastActivityAt: number | null
+} {
+  const agents = Array.isArray(ps.agents) ? ps.agents : []
+  const activeAgent = agents.find((a) => isBotTurnActiveState(a.state) || a.state === 'blocked' || a.state === 'waiting') || agents[0]
+  const psActive = isBotTurnActiveState(ps.status) || isBotTurnActiveState(ps.sidebarStatus)
+  const agentActive = Boolean(activeAgent && isBotTurnActiveState(activeAgent.state))
+  const blocked = Boolean(activeAgent && (activeAgent.state === 'blocked' || activeAgent.state === 'waiting'))
+  const title =
+    activeAgent?.taskTitle ||
+    activeAgent?.title ||
+    activeAgent?.conversationName ||
+    activeAgent?.displayName ||
+    ps.comment ||
+    ps.displayName ||
+    ps.title ||
+    null
+  const lastActivityAt = parseTimestampMs(
+    activeAgent?.updatedAt ?? activeAgent?.stateStartedAt ?? activeAgent?.lastActivityAt ?? ps.lastActivityAt
+  )
+  return {
+    active: psActive || agentActive,
+    blocked,
+    title: title ? redactSecrets(String(title).slice(0, 140)) : null,
+    toolName: activeAgent?.toolName || null,
+    agent: activeAgent?.agentType || activeAgent?.agent || null,
+    lastActivityAt
+  }
+}
 
 export function isWorkerStalled(state: WorkerNodeInfo['state'], lastActivityAt: number | null, now = Date.now()): boolean {
   if (state !== 'working' || !lastActivityAt) return false

@@ -1,63 +1,74 @@
 import * as THREE from '../vendor/three/three.module.min.js'
 import { OrbitControls } from '../vendor/three/OrbitControls.js'
 import { GLTFLoader } from '../vendor/three/GLTFLoader.js'
+import { RoomEnvironment } from '../vendor/three/RoomEnvironment.js'
 
 const DOCTRINES = {
   hybrid: {
-    bg: 0x030711,
+    bg: 0x040914,
     fog: 0x040b18,
     gridA: 0x00f0ff,
     gridB: 0xff8c00,
-    ambientColor: 0x88bbee,
-    ambientIntensity: 0.78,
-    keyColor: 0xe6f7ff,
-    keyIntensity: 2.25,
+    ambientColor: 0x9ec9f5,
+    ambientIntensity: 0.85,
+    envIntensity: 1.05,
+    keyColor: 0xf4fbff,
+    keyIntensity: 2.35,
+    fillColor: 0x60a5fa,
+    fillIntensity: 0.95,
     rimA: 0x00f0ff,
-    rimAIntensity: 28,
+    rimAIntensity: 32,
     rimB: 0x9d4edd,
-    rimBIntensity: 24,
+    rimBIntensity: 26,
     atField: 0xff9900
   },
   gundam: {
-    bg: 0x061226,
+    bg: 0x061328,
     fog: 0x081a34,
     gridA: 0x38bdf8,
     gridB: 0x00ff9d,
-    ambientColor: 0xaad8ff,
+    ambientColor: 0xbfe2ff,
     ambientIntensity: 0.95,
+    envIntensity: 1.25,
     keyColor: 0xffffff,
     keyIntensity: 2.55,
+    fillColor: 0x93c5fd,
+    fillIntensity: 1.1,
     rimA: 0x38bdf8,
-    rimAIntensity: 32,
+    rimAIntensity: 34,
     rimB: 0xfbbf24,
     rimBIntensity: 28,
     atField: 0x00ff9d
   },
   eva: {
-    bg: 0x13040b,
+    bg: 0x14050c,
     fog: 0x1c0710,
     gridA: 0xff6b00,
     gridB: 0xa3ff12,
-    ambientColor: 0xffb399,
-    ambientIntensity: 0.72,
-    keyColor: 0xffe4cc,
-    keyIntensity: 2.35,
+    ambientColor: 0xffc4ad,
+    ambientIntensity: 0.82,
+    envIntensity: 0.95,
+    keyColor: 0xffead6,
+    keyIntensity: 2.4,
+    fillColor: 0xfb7185,
+    fillIntensity: 0.85,
     rimA: 0xff5500,
-    rimAIntensity: 34,
-    rimB: 0xff1e56,
-    rimBIntensity: 30,
+    rimAIntensity: 36,
+    rimB: 0xa3ff12,
+    rimBIntensity: 28,
     atField: 0xff3b00
   }
 }
 
 const CAMERA_PRESETS = {
-  overview: { pos: [0, 28, 46], target: [0, 2.5, 0] },
-  hangar: { pos: [0, 12, 24], target: [0, 1.5, 0] },
-  hosts: { pos: [0, 20, 42], target: [0, 2.0, 0] },
-  orbit: { pos: [0, 24, 34], target: [0, 10.5, 0] }
+  overview: { pos: [0, 26, 44], target: [0, 2.2, 0] },
+  hangar: { pos: [0, 11, 23], target: [0, 1.5, 0] },
+  hosts: { pos: [0, 19, 40], target: [0, 2.0, 0] },
+  orbit: { pos: [0, 23, 33], target: [0, 10.5, 0] }
 }
 
 const TEX_KEYS = ['map', 'emissiveMap', 'roughnessMap', 'metalnessMap', 'normalMap', 'aoMap', 'alphaMap', 'envMap']
+const MAX_GLB_CONCURRENT = 4
 
 function decodeBase64ToArrayBuffer(b64) {
   const bin = atob(b64)
@@ -110,32 +121,89 @@ export function disposeObject3D(root, protectedAssets = null) {
   })
 }
 
+function addCadEdgeOverlays(root, color = 0x94d8ff, opacity = 0.24) {
+  const toAttach = []
+  root.traverse((obj) => {
+    if (obj.isMesh && obj.geometry && !obj.userData?.isCadEdge) {
+      toAttach.push(obj)
+    }
+  })
+  for (const mesh of toAttach) {
+    const edgeGeo = new THREE.EdgesGeometry(mesh.geometry, 26)
+    const edgeMat = new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity,
+      depthWrite: false
+    })
+    const lines = new THREE.LineSegments(edgeGeo, edgeMat)
+    lines.userData.isCadEdge = true
+    lines.raycast = () => {}
+    mesh.add(lines)
+  }
+}
+
+function setCadEdgeVisibility(root, visible) {
+  if (!root) return
+  root.traverse((obj) => {
+    if (obj.userData?.isCadEdge) {
+      obj.visible = Boolean(visible)
+    }
+  })
+}
+
+function createLoadingBeacon(colorHex = '#00f0ff') {
+  const group = new THREE.Group()
+  group.userData.isLoadingBeacon = true
+  const geo = new THREE.CylinderGeometry(0.45, 0.55, 1.3, 6, 1, true)
+  const mat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.35
+  })
+  const mesh = new THREE.Mesh(geo, mat)
+  mesh.position.y = 0.75
+  group.add(mesh)
+  return group
+}
+
 export class Scene3D {
   constructor(canvas, labelsEl, apiRequest, callbacks = {}) {
     this.canvas = canvas
     this.labelsEl = labelsEl
     this.apiRequest = apiRequest
     this.onSelect = callbacks.onSelect || (() => {})
+    this.onHover = callbacks.onHover || (() => {})
     this.onWebGlError = callbacks.onWebGlError || (() => {})
     this.onWebGlRestored = callbacks.onWebGlRestored || (() => {})
+    this.onGlbStatus = callbacks.onGlbStatus || (() => {})
 
     this.gltfLoader = new GLTFLoader()
     this.modelCache = new Map()
     this.pendingLoads = new Map()
+    this.rpcQueue = []
+    this.rpcActive = 0
+    this.wallFetchInfo = null
+    this.showCadEdges = false
+    this.failedLoadRetryTimer = null
+
     this.pickables = []
     this.labelEntries = []
     this.hostGaugeBars = new Map()
     this.hostLabelEntries = new Map()
     this.animatedBots = []
     this.animatedOrbitals = []
+    this.conduitEntries = []
     this.conduitPulses = []
     this.selected = null
-    this.hoveredObj = null
+    this.hoveredPick = null
     this.tourActive = false
     this.tourAngle = 0
     this.flyTarget = null
     this.themeMode = 'hybrid'
     this.lastRenderSig = ''
+    this.latestSnap = null
     this.currentHostRadius = 26
     this.hasFramedInitialFleet = false
     this.disposed = false
@@ -155,20 +223,20 @@ export class Scene3D {
 
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.2
+    this.renderer.toneMappingExposure = 1.18
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFShadowMap
 
     this.scene = new THREE.Scene()
-    this.camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.2, 300)
+    this.camera = new THREE.PerspectiveCamera(46, 16 / 9, 0.2, 320)
     const initOv = this.getOverviewPreset()
     this.camera.position.set(...initOv.pos)
 
     this.controls = new OrbitControls(this.camera, this.canvas)
     this.controls.enableDamping = true
-    this.controls.dampingFactor = 0.07
-    this.controls.maxDistance = 140
-    this.controls.minDistance = 6
+    this.controls.dampingFactor = 0.075
+    this.controls.maxDistance = 150
+    this.controls.minDistance = 5
     this.controls.maxPolarAngle = Math.PI * 0.48
     this.controls.target.set(...initOv.target)
 
@@ -192,8 +260,9 @@ export class Scene3D {
     this._onResize = () => this.handleResize()
     window.addEventListener('resize', this._onResize)
 
-    this._onPointerMove = (e) => this.updatePointer(e)
+    this._onPointerMove = (e) => this.handlePointerMove(e)
     this._onClick = (e) => this.handlePointerClick(e)
+    this._onDblClick = (e) => this.handlePointerDblClick(e)
     this._onContextLost = (e) => {
       e.preventDefault()
       this.contextLost = true
@@ -206,12 +275,34 @@ export class Scene3D {
     }
     this.canvas.addEventListener('pointermove', this._onPointerMove)
     this.canvas.addEventListener('click', this._onClick)
+    this.canvas.addEventListener('dblclick', this._onDblClick)
     this.canvas.addEventListener('webglcontextlost', this._onContextLost)
     this.canvas.addEventListener('webglcontextrestored', this._onContextRestored)
 
     this.timer = new THREE.Timer()
     this.timer.connect(document)
     this.animate()
+  }
+
+  setWallFetchInfo(wallUrl) {
+    if (!wallUrl || typeof wallUrl !== 'string') return
+    try {
+      const u = new URL(wallUrl)
+      const token = u.searchParams.get('token') || ''
+      if (token) {
+        this.wallFetchInfo = { origin: u.origin, token }
+      }
+    } catch {
+      // ignore invalid wallUrl
+    }
+  }
+
+  setShowCadEdges(enabled) {
+    this.showCadEdges = Boolean(enabled)
+    setCadEdgeVisibility(this.scene, this.showCadEdges)
+    for (const root of this.modelCache.values()) {
+      setCadEdgeVisibility(root, this.showCadEdges)
+    }
   }
 
   collectProtectedCacheAssets() {
@@ -236,29 +327,49 @@ export class Scene3D {
   }
 
   setupEnvironment() {
-    this.ambientLight = new THREE.AmbientLight(0x88bbee, 0.78)
+    // Procedural Studio IBL so metallic Sculta PBR surfaces reflect studio light boxes instead of pitch black
+    try {
+      this.pmremGenerator = new THREE.PMREMGenerator(this.renderer)
+      this.pmremGenerator.compileEquirectangularShader()
+      const roomEnv = new RoomEnvironment()
+      this.envTarget = this.pmremGenerator.fromScene(roomEnv, 0.04)
+      roomEnv.dispose()
+      this.scene.environment = this.envTarget.texture
+      this.scene.environmentIntensity = 1.05
+    } catch {
+      // Fall back gracefully if PMREM fails
+    }
+
+    this.hemiLight = new THREE.HemisphereLight(0xa5d8ff, 0x0b1220, 0.95)
+    this.scene.add(this.hemiLight)
+
+    this.ambientLight = new THREE.AmbientLight(0x9ec9f5, 0.85)
     this.scene.add(this.ambientLight)
 
-    this.keyLight = new THREE.DirectionalLight(0xe6f7ff, 2.25)
-    this.keyLight.position.set(22, 40, 24)
+    this.keyLight = new THREE.DirectionalLight(0xf4fbff, 2.35)
+    this.keyLight.position.set(24, 42, 26)
     this.keyLight.castShadow = true
     this.keyLight.shadow.mapSize.set(1024, 1024)
-    this.keyLight.shadow.camera.left = -42
-    this.keyLight.shadow.camera.right = 42
-    this.keyLight.shadow.camera.top = 42
-    this.keyLight.shadow.camera.bottom = -42
+    this.keyLight.shadow.camera.left = -44
+    this.keyLight.shadow.camera.right = 44
+    this.keyLight.shadow.camera.top = 44
+    this.keyLight.shadow.camera.bottom = -44
     this.keyLight.shadow.camera.near = 1
-    this.keyLight.shadow.camera.far = 120
+    this.keyLight.shadow.camera.far = 130
     this.keyLight.shadow.bias = -0.0005
     this.keyLight.shadow.camera.updateProjectionMatrix()
     this.scene.add(this.keyLight)
 
-    this.rimLightA = new THREE.PointLight(0x00f0ff, 28, 85, 1.35)
-    this.rimLightA.position.set(-20, 14, -18)
+    this.fillLight = new THREE.DirectionalLight(0x60a5fa, 0.95)
+    this.fillLight.position.set(-28, 18, -22)
+    this.scene.add(this.fillLight)
+
+    this.rimLightA = new THREE.PointLight(0x00f0ff, 32, 95, 1.3)
+    this.rimLightA.position.set(-22, 16, -20)
     this.scene.add(this.rimLightA)
 
-    this.rimLightB = new THREE.PointLight(0x9d4edd, 24, 85, 1.35)
-    this.rimLightB.position.set(20, 12, 18)
+    this.rimLightB = new THREE.PointLight(0x9d4edd, 26, 95, 1.3)
+    this.rimLightB.position.set(22, 14, 20)
     this.scene.add(this.rimLightB)
   }
 
@@ -291,39 +402,39 @@ export class Scene3D {
         varying vec3 vWorld;
         void main() {
           float dist = length(vWorld.xz);
-          float ringBot = smoothstep(0.20, 0.0, abs(dist - uBotRadius));
-          float ringHost = smoothstep(0.24, 0.0, abs(dist - uHostRadius));
-          float ringCore = smoothstep(0.18, 0.0, abs(dist - 5.2));
-          vec2 g = abs(fract(vWorld.xz * 0.35 - 0.5) - 0.5) / fwidth(vWorld.xz * 0.35);
+          float ringBot = smoothstep(0.18, 0.0, abs(dist - uBotRadius));
+          float ringHost = smoothstep(0.22, 0.0, abs(dist - uHostRadius));
+          float ringCore = smoothstep(0.16, 0.0, abs(dist - 5.2));
+          vec2 g = abs(fract(vWorld.xz * 0.25 - 0.5) - 0.5) / fwidth(vWorld.xz * 0.25);
           float line = 1.0 - min(min(g.x, g.y), 1.0);
-          float pulse = 0.58 + 0.42 * sin(dist * 0.38 - uTime * 1.8);
-          float fade = smoothstep(68.0, 10.0, dist);
+          float pulse = 0.65 + 0.35 * sin(dist * 0.32 - uTime * 1.6);
+          float fade = smoothstep(70.0, 12.0, dist);
           vec3 col = mix(uColorA, uColorB, clamp(dist / max(28.0, uHostRadius + 4.0), 0.0, 1.0));
-          float alpha = (line * 0.22 + (ringBot + ringHost + ringCore) * 0.58 * pulse) * fade;
-          gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.88));
+          float alpha = (line * 0.14 + (ringBot + ringHost + ringCore) * 0.52 * pulse) * fade;
+          gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.85));
         }
       `
     })
-    const floor = new THREE.Mesh(new THREE.CircleGeometry(68, 84), floorMat)
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(70, 84), floorMat)
     floor.rotation.x = -Math.PI / 2
     floor.position.y = -0.02
     this.scene.add(floor)
   }
 
   buildStarfield() {
-    const count = 650
+    const count = 520
     const pos = new Float32Array(count * 3)
     for (let i = 0; i < count; i++) {
-      const r = 74 + Math.random() * 68
+      const r = 76 + Math.random() * 68
       const theta = Math.random() * Math.PI * 2
       const phi = Math.acos(2 * Math.random() - 1)
       pos[i * 3] = r * Math.sin(phi) * Math.cos(theta)
-      pos[i * 3 + 1] = Math.abs(r * Math.cos(phi)) * 0.65 + 2
+      pos[i * 3 + 1] = Math.abs(r * Math.cos(phi)) * 0.65 + 3
       pos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta)
     }
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-    this.starMat = new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.16, transparent: true, opacity: 0.78 })
+    this.starMat = new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.15, transparent: true, opacity: 0.7 })
     this.scene.add(new THREE.Points(geo, this.starMat))
   }
 
@@ -337,10 +448,9 @@ export class Scene3D {
     }
     this.coreGroup.add(this.coreAnchor)
 
-    // Luminous stepped octagonal command dais under MAGI Core
     const daisBase = new THREE.Mesh(
       new THREE.CylinderGeometry(4.6, 5.1, 0.34, 8),
-      new THREE.MeshStandardMaterial({ color: 0x0b1526, metalness: 0.82, roughness: 0.26 })
+      new THREE.MeshStandardMaterial({ color: 0x101c30, metalness: 0.82, roughness: 0.24 })
     )
     daisBase.position.y = 0.17
     daisBase.receiveShadow = true
@@ -359,21 +469,19 @@ export class Scene3D {
     daisRim.position.y = 0.35
     this.coreAnchor.add(daisRim)
 
-    // Scaled & elevated NERV Central Dogma + MAGI Triad
     this.attachGlbModel(this.coreAnchor, { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00', scale: 1.75, y: 0.28 })
 
-    // Hovering Ramiel Octahedron cleanly above MAGI Triad at Y = 6.2
-    this.ramielBaseY = 6.2
+    this.ramielBaseY = 6.3
     this.ramielHolder = new THREE.Group()
     this.ramielHolder.position.set(0, this.ramielBaseY, 0)
     this.attachGlbModel(this.ramielHolder, { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff', scale: 1.15, y: 0 })
     this.coreAnchor.add(this.ramielHolder)
 
-    const psychoGeo = new THREE.TorusGeometry(5.3, 0.065, 12, 64)
+    const psychoGeo = new THREE.TorusGeometry(5.3, 0.06, 12, 64)
     this.psychoMat = new THREE.MeshStandardMaterial({
       color: 0x00f0ff,
       emissive: 0x00f0ff,
-      emissiveIntensity: 1.45,
+      emissiveIntensity: 1.4,
       roughness: 0.2,
       metalness: 0.8
     })
@@ -382,7 +490,6 @@ export class Scene3D {
     this.psychoRing.position.y = 0.48
     this.coreGroup.add(this.psychoRing)
 
-    // AT-Field hexagonal containment barrier (visible when Needs You > 0)
     const atGeo = new THREE.IcosahedronGeometry(7.8, 1)
     this.atFieldMat = new THREE.MeshBasicMaterial({
       color: 0xff9900,
@@ -400,11 +507,18 @@ export class Scene3D {
     const d = DOCTRINES[this.themeMode]
     if (!this.scene) return
     this.scene.background = new THREE.Color(d.bg)
-    this.scene.fog = new THREE.FogExp2(d.fog, 0.0095)
+    this.scene.fog = new THREE.FogExp2(d.fog, 0.0082)
+    if (this.scene.environment) {
+      this.scene.environmentIntensity = d.envIntensity
+    }
     this.ambientLight.color.setHex(d.ambientColor)
     this.ambientLight.intensity = d.ambientIntensity
     this.keyLight.color.setHex(d.keyColor)
     this.keyLight.intensity = d.keyIntensity
+    if (this.fillLight) {
+      this.fillLight.color.setHex(d.fillColor)
+      this.fillLight.intensity = d.fillIntensity
+    }
     this.rimLightA.color.setHex(d.rimA)
     this.rimLightA.intensity = d.rimAIntensity
     this.rimLightB.color.setHex(d.rimB)
@@ -424,7 +538,7 @@ export class Scene3D {
   getOverviewPreset() {
     const r = this.currentHostRadius || 26
     return {
-      pos: [0, Math.round(r * 0.96), Math.round(r * 1.72)],
+      pos: [0, Math.round(r * 0.92), Math.round(r * 1.65)],
       target: [0, 2.2, 0]
     }
   }
@@ -435,7 +549,7 @@ export class Scene3D {
       return this.tourActive
     }
     this.tourActive = false
-    const p = preset === 'overview' ? this.getOverviewPreset() : CAMERA_PRESETS[preset]
+    const p = preset === 'overview' || preset === 'fit' ? this.getOverviewPreset() : CAMERA_PRESETS[preset]
     if (!p) return false
     this.flyTarget = {
       pos: new THREE.Vector3(...p.pos),
@@ -452,12 +566,78 @@ export class Scene3D {
     const tp = this.selected.worldPos.clone()
     const horiz = new THREE.Vector3(tp.x, 0, tp.z)
     if (horiz.lengthSq() < 0.01) horiz.set(0, 0, 1)
-    horiz.normalize().multiplyScalar(11)
-    horiz.y = 6.5
+    horiz.normalize().multiplyScalar(10.5)
+    horiz.y = 6.2
     this.flyTarget = {
       pos: tp.clone().add(horiz),
-      target: tp.clone().add(new THREE.Vector3(0, 1.4, 0))
+      target: tp.clone().add(new THREE.Vector3(0, 1.3, 0))
     }
+  }
+
+  enqueueRpc(fn) {
+    return new Promise((resolve, reject) => {
+      this.rpcQueue.push({ fn, resolve, reject })
+      this.drainRpcQueue()
+    })
+  }
+
+  drainRpcQueue() {
+    while (this.rpcActive < MAX_GLB_CONCURRENT && this.rpcQueue.length > 0) {
+      const task = this.rpcQueue.shift()
+      this.rpcActive++
+      Promise.resolve()
+        .then(() => task.fn())
+        .then(task.resolve, task.reject)
+        .finally(() => {
+          this.rpcActive--
+          this.drainRpcQueue()
+        })
+    }
+  }
+
+  async fetchGlbBufferWithRetry(spec) {
+    let lastErr = null
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.disposed) throw new Error('disposed')
+      try {
+        const res = await this.enqueueRpc(() =>
+          this.apiRequest('hq3d.getModelGlb', {
+            blueprintId: spec.blueprintId,
+            customModelKey: spec.customModelKey,
+            colorHex: spec.colorHex
+          })
+        )
+        if (res?.ok && res.glbBase64) {
+          return decodeBase64ToArrayBuffer(res.glbBase64)
+        }
+        lastErr = new Error(res?.error || 'GLB RPC missing data')
+      } catch (err) {
+        lastErr = err
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt)))
+      }
+    }
+
+    // Optional loopback binary HTTP fallback if wallUrl is reachable
+    if (this.wallFetchInfo?.origin && this.wallFetchInfo?.token) {
+      try {
+        const id = spec.customModelKey || spec.blueprintId || 'gundam-command'
+        const q = new URLSearchParams()
+        if (spec.colorHex) q.set('color', spec.colorHex)
+        const qs = q.toString()
+        const r = await fetch(`${this.wallFetchInfo.origin}/api/models/${encodeURIComponent(id)}.glb${qs ? `?${qs}` : ''}`, {
+          headers: { 'X-HQ-Token': this.wallFetchInfo.token },
+          cache: 'no-store'
+        })
+        if (r.ok) {
+          return await r.arrayBuffer()
+        }
+      } catch {
+        // CSP or unreachable in sidebar context
+      }
+    }
+    throw lastErr || new Error('Failed to load Sculta GLB')
   }
 
   async loadGlbTemplate(spec) {
@@ -467,13 +647,7 @@ export class Scene3D {
 
     const p = (async () => {
       try {
-        const res = await this.apiRequest('hq3d.getModelGlb', {
-          blueprintId: spec.blueprintId,
-          customModelKey: spec.customModelKey,
-          colorHex: spec.colorHex
-        })
-        if (!res?.ok || !res.glbBase64) throw new Error('GLB RPC missing data')
-        const buf = decodeBase64ToArrayBuffer(res.glbBase64)
+        const buf = await this.fetchGlbBufferWithRetry(spec)
         const gltf = await new Promise((resolve, reject) => {
           this.gltfLoader.parse(buf, '', resolve, reject)
         })
@@ -484,19 +658,24 @@ export class Scene3D {
             obj.receiveShadow = true
           }
         })
+        addCadEdgeOverlays(root, 0x94d8ff, 0.26)
+        setCadEdgeVisibility(root, this.showCadEdges)
         this.modelCache.set(key, root)
+        this.onGlbStatus({ ok: true, key })
         return root
-      } catch {
-        const fb = new THREE.Group()
-        const mat = new THREE.MeshStandardMaterial({
-          color: spec.colorHex || '#00f0ff',
-          metalness: 0.7,
-          roughness: 0.25
-        })
-        const mesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.8, 0), mat)
-        mesh.position.y = 1.0
-        fb.add(mesh)
-        return fb
+      } catch (err) {
+        this.onGlbStatus({ ok: false, key, error: err?.message || String(err) })
+        // Schedule automatic self-heal rebuild rather than locking onto permanent fallback shapes
+        if (!this.failedLoadRetryTimer && !this.disposed) {
+          this.failedLoadRetryTimer = setTimeout(() => {
+            this.failedLoadRetryTimer = null
+            if (!this.disposed && this.latestSnap) {
+              this.lastRenderSig = ''
+              this.updateSnapshot(this.latestSnap)
+            }
+          }, 3000)
+        }
+        return null
       } finally {
         this.pendingLoads.delete(key)
       }
@@ -507,27 +686,39 @@ export class Scene3D {
   }
 
   attachGlbModel(parent, spec) {
+    const beacon = createLoadingBeacon(spec.colorHex || '#00f0ff')
+    const s = spec.scale || 1
+    beacon.scale.set(s, s, s)
+    beacon.position.y = spec.y ?? 0
+    parent.add(beacon)
+
     this.loadGlbTemplate(spec).then((tpl) => {
-      if (this.disposed) return
+      if (this.disposed || !parent.parent) return
+      if (!tpl) return
+      if (beacon.parent === parent) {
+        disposeObject3D(beacon)
+        parent.remove(beacon)
+      }
       const clone = tpl.clone()
-      const s = spec.scale || 1
       clone.scale.set(s, s, s)
       clone.position.y = spec.y ?? 0
+      setCadEdgeVisibility(clone, this.showCadEdges)
       parent.add(clone)
     })
   }
 
   updateSnapshot(snap) {
     if (!this.scene || !snap) return
+    this.latestSnap = snap
+    if (snap.config?.wallUrl) this.setWallFetchInfo(snap.config.wallUrl)
     this.applyDoctrine(snap.themeMode || 'hybrid')
     const hasNeedsYou = (snap.summary?.needsYouCount || 0) > 0
     this.atFieldMat.opacity = hasNeedsYou ? 0.22 : 0.0
 
-    // Structural signature ONLY: excludes continuously varying cpuPct/ramPct/diskPct/gpu.utilPct
     const sig = JSON.stringify({
       t: snap.themeMode,
       s: (snap.squads || []).map((q) => [q.id, q.colorHex, q.blueprintId, q.customModelKey, q.botIds]),
-      b: (snap.bots || []).map((b) => [b.id, b.state, b.blueprintId, b.customModelKey, b.needsYouCount, b.squadId]),
+      b: (snap.bots || []).map((b) => [b.id, b.state, b.blueprintId, b.customModelKey, b.needsYouCount, b.squadId, b.activeSessionTitle]),
       h: (snap.hosts || []).map((h) => [h.id, h.online, h.activeWorkers, Boolean(h.rex?.available), h.rex?.oscCounts?.blocked ?? 0]),
       w: (snap.workers || []).map((w) => [w.id, w.host, w.bot, w.state, w.stalled]),
       k: snap.knowledgeOrbit
@@ -555,7 +746,8 @@ export class Scene3D {
       }
       const lbl = this.hostLabelEntries.get(host.id)
       if (lbl) {
-        lbl.text = `${host.label} · ${host.online ? `CPU ${m?.cpuPct ?? 0}%` : 'OFFLINE'} · W:${host.activeWorkers}`
+        const archivedSuffix = lbl.archivedCount > 0 ? ` · +${lbl.archivedCount} arch` : ''
+        lbl.text = `${host.label} · ${host.online ? `CPU ${m?.cpuPct ?? 0}%` : 'OFFLINE'} · W:${host.activeWorkers}${archivedSuffix}`
       }
     }
   }
@@ -566,6 +758,31 @@ export class Scene3D {
       const child = group.children[0]
       disposeObject3D(child, protectedAssets)
       group.remove(child)
+    }
+  }
+
+  isRelatedConduit(conduit, pick) {
+    if (!pick) return false
+    if (pick.kind === 'bot') return conduit.botName === pick.botName || conduit.botId === pick.id
+    if (pick.kind === 'squad') return conduit.squadId === pick.id
+    if (pick.kind === 'host') return conduit.hostId === pick.id
+    if (pick.kind === 'worker') return conduit.workerId === pick.id
+    return false
+  }
+
+  refreshConduitSpotlight() {
+    const focusPick = this.hoveredPick || this.selected
+    for (const c of this.conduitEntries) {
+      if (!focusPick) {
+        c.mesh.material.opacity = c.baseOpacity
+        c.mesh.scale.set(1, 1, 1)
+      } else if (this.isRelatedConduit(c, focusPick)) {
+        c.mesh.material.opacity = 0.94
+        c.mesh.scale.set(1.25, 1.25, 1.25)
+      } else {
+        c.mesh.material.opacity = 0.08
+        c.mesh.scale.set(0.8, 0.8, 0.8)
+      }
     }
   }
 
@@ -580,6 +797,7 @@ export class Scene3D {
     this.hostLabelEntries.clear()
     this.animatedBots = []
     this.animatedOrbitals = []
+    this.conduitEntries = []
     this.conduitPulses = []
 
     const squads = snap.squads || []
@@ -587,7 +805,6 @@ export class Scene3D {
     const botPosMap = new Map()
     const workerPosMap = new Map()
 
-    // Group Bots into distinct Squad sectors and scale dynamic radii cleanly
     const bots = snap.bots || []
     const orderedBots = []
     const seenBotIds = new Set()
@@ -606,13 +823,13 @@ export class Scene3D {
       }
     }
 
-    const botRadius = Math.max(14, (orderedBots.length * 4.4) / (2 * Math.PI))
-    const hostRadius = Math.max(26, botRadius + 12)
+    const botRadius = Math.max(14, (orderedBots.length * 4.5) / (2 * Math.PI))
+    const hostRadius = Math.max(26, botRadius + 12.5)
     this.currentHostRadius = hostRadius
     this.gridUniforms.uBotRadius.value = botRadius
     this.gridUniforms.uHostRadius.value = hostRadius
     if (this.controls) {
-      this.controls.maxDistance = Math.max(140, Math.round(hostRadius * 3.5))
+      this.controls.maxDistance = Math.max(150, Math.round(hostRadius * 3.5))
     }
     if (!this.hasFramedInitialFleet && (orderedBots.length > 0 || (snap.hosts || []).length > 0)) {
       this.hasFramedInitialFleet = true
@@ -623,31 +840,49 @@ export class Scene3D {
       this.flyTarget = null
     }
 
-    // Squad sector floor arcs
+    // 1. Squad Hangar Sectors (curved floor arcs + clean sector headers)
     const totalBots = Math.max(1, orderedBots.length)
     let cursorIdx = 0
     for (const sq of squads) {
-      const sqCount = orderedBots.filter((b) => b.squadId === sq.id).length
+      const sqBots = orderedBots.filter((b) => b.squadId === sq.id)
+      const sqCount = sqBots.length
       if (sqCount <= 0) continue
       const startA = (cursorIdx / totalBots) * Math.PI * 2 - Math.PI / 2 - 0.08
       const sweepA = (sqCount / totalBots) * Math.PI * 2
       const arc = new THREE.Mesh(
-        new THREE.RingGeometry(botRadius - 2.3, botRadius - 2.0, Math.max(8, sqCount * 6), 1, startA, Math.max(0.12, sweepA - 0.06)),
-        new THREE.MeshBasicMaterial({ color: sq.colorHex || '#00f0ff', side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+        new THREE.RingGeometry(botRadius - 2.35, botRadius - 1.95, Math.max(10, sqCount * 6), 1, startA, Math.max(0.14, sweepA - 0.06)),
+        new THREE.MeshBasicMaterial({ color: sq.colorHex || '#00f0ff', side: THREE.DoubleSide, transparent: true, opacity: 0.52 })
       )
       arc.rotation.x = Math.PI / 2
       arc.position.y = 0.03
       this.hangarGroup.add(arc)
+
+      const midA = startA + sweepA * 0.5
+      const hx = Math.cos(midA) * (botRadius - 3.6)
+      const hz = Math.sin(midA) * (botRadius - 3.6)
+      const workingInSq = sqBots.filter((b) => b.state === 'working').length
+      this.labelEntries.push({
+        worldPos: new THREE.Vector3(hx, 0.85, hz),
+        text: `${sq.name.toUpperCase()} (${workingInSq}/${sqCount})`,
+        cls: workingInSq > 0 ? 'working squad-tag' : 'squad-tag',
+        priority: 64,
+        alwaysShow: false,
+        showOnHoverOnly: false,
+        pick: { kind: 'squad', id: sq.id, label: sq.name, worldPos: new THREE.Vector3(hx, 1.2, hz) }
+      })
+
       cursorIdx += sqCount
     }
 
-    // 1. Inner Ring (dynamic botRadius): Bot Mechas & Squad Catapults
+    // 2. Inner Ring: Bot Mechas (Active-first hierarchy; compact idle markers)
     orderedBots.forEach((bot, idx) => {
       const angle = (idx / totalBots) * Math.PI * 2 - Math.PI / 2
       const x = Math.cos(angle) * botRadius
       const z = Math.sin(angle) * botRadius
       const squad = squadById.get(bot.squadId)
       const colorHex = squad?.colorHex || '#00f0ff'
+      const isWorking = bot.state === 'working'
+      const isAlert = bot.needsYouCount > 0
 
       const unit = new THREE.Group()
       unit.position.set(x, 0, z)
@@ -658,66 +893,81 @@ export class Scene3D {
       botPosMap.set(bot.name, new THREE.Vector3(x, 1.6, z))
 
       const pad = new THREE.Mesh(
-        new THREE.CylinderGeometry(1.75, 1.95, 0.24, 6),
-        new THREE.MeshStandardMaterial({ color: 0x101a2d, metalness: 0.78, roughness: 0.3 })
+        new THREE.CylinderGeometry(1.65, 1.85, 0.22, 6),
+        new THREE.MeshStandardMaterial({
+          color: isWorking ? 0x13283d : 0x0d1626,
+          metalness: 0.82,
+          roughness: 0.25
+        })
       )
-      pad.position.y = 0.12
+      pad.position.y = 0.11
+      pad.receiveShadow = true
       unit.add(pad)
 
       const trimRing = new THREE.Mesh(
-        new THREE.RingGeometry(1.75, 1.92, 6),
-        new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide })
+        new THREE.RingGeometry(1.66, 1.84, 6),
+        new THREE.MeshBasicMaterial({
+          color: isAlert ? '#ffb800' : colorHex,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: isWorking || isAlert ? 0.95 : 0.42
+        })
       )
       trimRing.rotation.x = -Math.PI / 2
-      trimRing.position.y = 0.25
+      trimRing.position.y = 0.23
       unit.add(trimRing)
 
       const mechaHolder = new THREE.Group()
-      mechaHolder.position.y = 0.24
+      mechaHolder.position.y = 0.22
       unit.add(mechaHolder)
       this.attachGlbModel(mechaHolder, {
         blueprintId: bot.blueprintId,
         customModelKey: bot.customModelKey || squad?.customModelKey,
         colorHex,
-        scale: 1.25,
+        scale: isWorking || isAlert ? 1.32 : 1.18,
         y: 0
       })
 
-      if (bot.state === 'working') {
-        const exhaust = new THREE.Mesh(
-          new THREE.ConeGeometry(0.28, 0.9, 12),
-          new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.75 })
+      if (isWorking) {
+        const beaconRing = new THREE.Mesh(
+          new THREE.TorusGeometry(2.02, 0.045, 8, 32),
+          new THREE.MeshBasicMaterial({ color: 0x00ff9d, transparent: true, opacity: 0.85 })
         )
-        exhaust.rotation.x = Math.PI
-        exhaust.position.set(0, 0.6, -0.65)
-        mechaHolder.add(exhaust)
-        this.animatedBots.push({ holder: mechaHolder, baseY: 0.24, phase: idx * 1.1 })
+        beaconRing.rotation.x = Math.PI / 2
+        beaconRing.position.y = 0.28
+        unit.add(beaconRing)
+        this.animatedBots.push({ holder: mechaHolder, baseY: 0.22, phase: idx * 1.1 })
       }
 
-      if (bot.needsYouCount > 0) {
+      if (isAlert) {
         const alertRing = new THREE.Mesh(
-          new THREE.TorusGeometry(2.15, 0.05, 8, 32),
+          new THREE.TorusGeometry(2.18, 0.06, 8, 32),
           new THREE.MeshBasicMaterial({ color: 0xffb800 })
         )
         alertRing.rotation.x = Math.PI / 2
-        alertRing.position.y = 0.35
+        alertRing.position.y = 0.36
         unit.add(alertRing)
       }
 
-      const priority = bot.needsYouCount > 0 ? 90 : bot.state === 'working' ? 70 : 20
+      const priority = isAlert ? 95 : isWorking ? 82 : 15
+      const taskNote = isWorking && bot.activeSessionTitle ? ` · ${bot.activeSessionTitle.slice(0, 22)}` : ''
+      const pctNote = typeof bot.progressPct === 'number' ? ` ${bot.progressPct}%` : ''
       this.labelEntries.push({
-        worldPos: new THREE.Vector3(x, 3.3, z),
-        text: `${bot.shortName} · ${bot.state.toUpperCase()}${bot.needsYouCount > 0 ? ` [${bot.needsYouCount}!]` : ''}`,
-        cls: bot.needsYouCount > 0 ? 'alert' : bot.state === 'working' ? 'working' : '',
+        worldPos: new THREE.Vector3(x, isWorking || isAlert ? 3.55 : 3.2, z),
+        text: `${bot.shortName}${isWorking ? ` · ACTIVE${pctNote}${taskNote}` : ''}${isAlert ? ` [${bot.needsYouCount}!]` : ''}`,
+        cls: isAlert ? 'alert' : isWorking ? 'working' : '',
         priority,
-        alwaysShow: bot.needsYouCount > 0,
+        alwaysShow: isAlert || isWorking,
+        showOnHoverOnly: !isAlert && !isWorking,
         pick: unit.userData.pick
       })
     })
 
-    // 2. Outer Ring (dynamic hostRadius): Compute Host Carriers + 5 Metric Columns + Worker Pods
+    // 3. Outer Ring: Compute Host Carriers + 5 Metric Columns + Aggregated Worker Pods
     const hosts = snap.hosts || []
     const totalHosts = Math.max(1, hosts.length)
+    const visibleWorkerIds = new Set()
+
     hosts.forEach((host, hIdx) => {
       const angle = (hIdx / totalHosts) * Math.PI * 2 + 0.35
       const hx = Math.cos(angle) * hostRadius
@@ -732,7 +982,6 @@ export class Scene3D {
       const hullColor = host.online ? '#22d3ee' : '#ef4444'
       this.attachGlbModel(carrier, { blueprintId: 'host-carrier', colorHex: hullColor, scale: 1.4, y: 0 })
 
-      // 5 unit-height scaled 3D telemetry columns: CPU, RAM, DISK, GPU, VRAM
       const m = host.metrics
       const vramPct = m?.gpu?.vramTotalMiB ? Math.round((m.gpu.vramUsedMiB / m.gpu.vramTotalMiB) * 100) : 0
       const cols = [
@@ -763,7 +1012,7 @@ export class Scene3D {
 
       if (host.rex?.available) {
         const rexRing = new THREE.Mesh(
-          new THREE.RingGeometry(2.6, 2.78, 32),
+          new THREE.RingGeometry(2.65, 2.82, 32),
           new THREE.MeshBasicMaterial({
             color: host.rex.oscCounts.blocked > 0 ? 0xffb800 : 0x00ff9d,
             side: THREE.DoubleSide
@@ -774,24 +1023,14 @@ export class Scene3D {
         carrier.add(rexRing)
       }
 
-      const hostLbl = {
-        worldPos: new THREE.Vector3(hx, 4.6, hz),
-        text: `${host.label} · ${host.online ? `CPU ${m?.cpuPct ?? 0}%` : 'OFFLINE'} · W:${host.activeWorkers}`,
-        cls: !host.online ? 'alert' : host.activeWorkers > 0 ? 'working' : '',
-        priority: 60,
-        alwaysShow: false,
-        pick: carrier.userData.pick
-      }
-      this.labelEntries.push(hostLbl)
-      this.hostLabelEntries.set(host.id, hostLbl)
-
       const workerPriority = (state) => {
+        if (state === 'permission') return 4
         if (state === 'working') return 3
-        if (state === 'permission') return 2
-        if (state === 'failed') return 1
+        if (state === 'failed') return 2
+        if (state === 'succeeded') return 1
         return 0
       }
-      const hostWorkers = (snap.workers || [])
+      const allHostWorkers = (snap.workers || [])
         .filter((w) => w.host === host.id)
         .slice()
         .sort((a, b) => {
@@ -800,16 +1039,36 @@ export class Scene3D {
           if (pa !== pb) return pb - pa
           return (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
         })
-        .slice(0, 10)
-      hostWorkers.forEach((w, wIdx) => {
-        const wa = angle + (wIdx - (hostWorkers.length - 1) / 2) * 0.22
-        const wr = hostRadius - 4.2
+
+      // Show all active/blocked/failed pods up to 6, plus at most 1-2 recent pods; aggregate older completed pods
+      const activeOrImportant = allHostWorkers.filter((w) => w.state === 'working' || w.state === 'permission' || w.state === 'failed')
+      const visiblePods = (activeOrImportant.length > 0 ? activeOrImportant : allHostWorkers.slice(0, 2)).slice(0, 6)
+      const archivedCount = Math.max(0, allHostWorkers.length - visiblePods.length)
+
+      const archivedSuffix = archivedCount > 0 ? ` · +${archivedCount} arch` : ''
+      const hostLbl = {
+        worldPos: new THREE.Vector3(hx, 4.7, hz),
+        text: `${host.label} · ${host.online ? `CPU ${m?.cpuPct ?? 0}%` : 'OFFLINE'} · W:${host.activeWorkers}${archivedSuffix}`,
+        cls: !host.online ? 'alert' : host.activeWorkers > 0 ? 'working' : '',
+        priority: 75,
+        alwaysShow: true,
+        showOnHoverOnly: false,
+        archivedCount,
+        pick: carrier.userData.pick
+      }
+      this.labelEntries.push(hostLbl)
+      this.hostLabelEntries.set(host.id, hostLbl)
+
+      visiblePods.forEach((w, wIdx) => {
+        visibleWorkerIds.add(w.id)
+        const wa = angle + (wIdx - (visiblePods.length - 1) / 2) * 0.26
+        const wr = hostRadius - 4.0
         const wx = Math.cos(wa) * wr
         const wz = Math.sin(wa) * wr
-        const wy = 1.6 + (wIdx % 2) * 0.7
+        const wy = 1.65 + (wIdx % 2) * 0.65
         const pod = new THREE.Group()
         pod.position.set(wx, wy, wz)
-        pod.userData.pick = { kind: 'worker', id: w.id, botName: w.bot, worldPos: new THREE.Vector3(wx, wy, wz) }
+        pod.userData.pick = { kind: 'worker', id: w.id, botName: w.bot, hostId: host.id, squadId: w.squadId, worldPos: new THREE.Vector3(wx, wy, wz) }
         this.hostsGroup.add(pod)
         this.pickables.push(pod)
         workerPosMap.set(w.id, new THREE.Vector3(wx, wy + 0.5, wz))
@@ -823,28 +1082,39 @@ export class Scene3D {
       })
     })
 
-    // 3. 3D Plasma Beam Conduits (Strictly attributed Bot -> Worker only)
+    // 4. Spotlight Plasma Conduits (active/blocked/failed or related to selected/hovered)
     for (const w of snap.workers || []) {
-      if (!w.bot) continue
+      if (!w.bot || !visibleWorkerIds.has(w.id)) continue
       const fromPos = botPosMap.get(w.bot)
       const toPos = workerPosMap.get(w.id)
       if (!fromPos || !toPos) continue
       const squad = squadById.get(w.squadId)
       const colorHex = w.state === 'permission' ? '#ffb800' : w.state === 'failed' ? '#ff2a5f' : squad?.colorHex || '#00f0ff'
+      const isLive = w.state === 'working' || w.state === 'permission'
+      const baseOpacity = isLive ? 0.76 : 0.22
       const mid = fromPos.clone().lerp(toPos, 0.5)
       mid.y += 4.2
       const curve = new THREE.QuadraticBezierCurve3(fromPos, mid, toPos)
       const tube = new THREE.Mesh(
-        new THREE.TubeGeometry(curve, 24, w.state === 'working' ? 0.07 : 0.04, 8, false),
+        new THREE.TubeGeometry(curve, 24, isLive ? 0.065 : 0.035, 8, false),
         new THREE.MeshBasicMaterial({
           color: colorHex,
           transparent: true,
-          opacity: w.state === 'working' ? 0.78 : 0.32
+          opacity: baseOpacity
         })
       )
       this.conduitsGroup.add(tube)
+      this.conduitEntries.push({
+        mesh: tube,
+        baseOpacity,
+        botName: w.bot,
+        botId: bots.find((b) => b.name === w.bot)?.id || '',
+        squadId: w.squadId,
+        hostId: w.host,
+        workerId: w.id
+      })
 
-      if (w.state === 'working' || w.state === 'permission') {
+      if (isLive) {
         const pulse = new THREE.Mesh(
           new THREE.SphereGeometry(0.18, 10, 10),
           new THREE.MeshBasicMaterial({ color: 0xffffff })
@@ -853,8 +1123,9 @@ export class Scene3D {
         this.conduitPulses.push({ curve, mesh: pulse, t: Math.random(), speed: 0.35 + Math.random() * 0.25 })
       }
     }
+    this.refreshConduitSpotlight()
 
-    // 4. High-Orbit Knowledge & Capability Ring (Y = +12.5, R = 20) — clears MAGI Core & Ramiel
+    // 5. High-Orbit Knowledge & Capability Ring (Y = +12.5, R = 20)
     const ko = snap.knowledgeOrbit
     const orbitY = 12.5
     const orbitR = 20
@@ -864,7 +1135,7 @@ export class Scene3D {
         tab: 'wiki',
         blueprintId: 'wiki-spire',
         colorHex: '#38bdf8',
-        label: `LLM WIKI · ${ko?.wiki?.available ? 'ONLINE' : 'OFFLINE'}`,
+        label: `WIKI · ${ko?.wiki?.available ? 'ONLINE' : 'OFFLINE'}`,
         angle: Math.PI * 0.25
       },
       {
@@ -872,7 +1143,7 @@ export class Scene3D {
         tab: 'memory',
         blueprintId: 'memory-cube',
         colorHex: '#a77bff',
-        label: `MEMORY · ${ko?.memory?.totalLines ?? 0}L (${ko?.memory?.botCount ?? 0} BOTS)`,
+        label: `MEMORY · ${ko?.memory?.totalLines ?? 0}L`,
         angle: Math.PI * 0.75
       },
       {
@@ -888,14 +1159,14 @@ export class Scene3D {
         tab: 'mcp',
         blueprintId: 'mcp-pylon',
         colorHex: '#f59e0b',
-        label: `MCP GRID · ${(ko?.mcp?.globalCount ?? 0) + (ko?.mcp?.perBotCount ?? 0)}`,
+        label: `MCP · ${(ko?.mcp?.globalCount ?? 0) + (ko?.mcp?.perBotCount ?? 0)}`,
         angle: Math.PI * 1.75
       }
     ]
 
     const orbitRingMesh = new THREE.Mesh(
-      new THREE.TorusGeometry(orbitR, 0.045, 8, 96),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35 })
+      new THREE.TorusGeometry(orbitR, 0.04, 8, 96),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.28 })
     )
     orbitRingMesh.rotation.x = Math.PI / 2
     orbitRingMesh.position.y = orbitY
@@ -920,7 +1191,7 @@ export class Scene3D {
       this.orbitGroup.add(
         new THREE.Line(
           tetherGeo,
-          new THREE.LineBasicMaterial({ color: orb.colorHex, transparent: true, opacity: 0.25 })
+          new THREE.LineBasicMaterial({ color: orb.colorHex, transparent: true, opacity: 0.14 })
         )
       )
 
@@ -928,8 +1199,9 @@ export class Scene3D {
         worldPos: new THREE.Vector3(ox, orbitY + 2.8, oz),
         text: orb.label,
         cls: '',
-        priority: 50,
+        priority: 52,
         alwaysShow: false,
+        showOnHoverOnly: false,
         pick: node.userData.pick
       })
     })
@@ -941,18 +1213,47 @@ export class Scene3D {
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
   }
 
-  handlePointerClick(e) {
-    this.updatePointer(e)
+  pickUnderPointer() {
     this.raycaster.setFromCamera(this.pointer, this.camera)
     const hits = this.raycaster.intersectObjects(this.pickables, true)
-    if (hits.length === 0) return
+    if (hits.length === 0) return null
     let cur = hits[0].object
     while (cur && !cur.userData?.pick) {
       cur = cur.parent
     }
-    if (cur?.userData?.pick) {
-      this.selected = cur.userData.pick
+    return cur?.userData?.pick || null
+  }
+
+  handlePointerMove(e) {
+    this.updatePointer(e)
+    const nextHover = this.pickUnderPointer()
+    const prevKey = this.hoveredPick ? `${this.hoveredPick.kind}:${this.hoveredPick.id}` : ''
+    const nextKey = nextHover ? `${nextHover.kind}:${nextHover.id}` : ''
+    if (prevKey !== nextKey) {
+      this.hoveredPick = nextHover
+      this.canvas.style.cursor = nextHover ? 'pointer' : 'grab'
+      this.refreshConduitSpotlight()
+      this.onHover(nextHover)
+    }
+  }
+
+  handlePointerClick(e) {
+    this.updatePointer(e)
+    const pick = this.pickUnderPointer()
+    if (!pick) return
+    this.selected = pick
+    this.refreshConduitSpotlight()
+    this.onSelect(this.selected)
+  }
+
+  handlePointerDblClick(e) {
+    this.updatePointer(e)
+    const pick = this.pickUnderPointer()
+    if (pick) {
+      this.selected = pick
+      this.refreshConduitSpotlight()
       this.onSelect(this.selected)
+      this.focusSelected()
     }
   }
 
@@ -960,8 +1261,8 @@ export class Scene3D {
     if (!this.renderer) return
     const parent = this.canvas.parentElement
     if (!parent) return
-    const w = Math.max(240, parent.clientWidth)
-    const h = Math.max(200, parent.clientHeight)
+    const w = Math.max(220, parent.clientWidth)
+    const h = Math.max(180, parent.clientHeight)
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(w, h, false)
@@ -980,6 +1281,7 @@ export class Scene3D {
         ev.stopPropagation()
         if (el._pick) {
           this.selected = el._pick
+          this.refreshConduitSpotlight()
           this.onSelect(el._pick)
         }
       })
@@ -990,33 +1292,42 @@ export class Scene3D {
     }
 
     const vec = new THREE.Vector3()
+    const compactWidth = w < 620
     const projected = this.labelEntries.map((entry, i) => {
       const isSel = Boolean(this.selected && this.selected.id === entry.pick.id && this.selected.kind === entry.pick.kind)
+      const isHov = Boolean(this.hoveredPick && this.hoveredPick.id === entry.pick.id && this.hoveredPick.kind === entry.pick.kind)
+      if (entry.showOnHoverOnly && !isSel && !isHov) {
+        return { i, visible: false, isSel, isHov, prio: 0 }
+      }
+      if (compactWidth && entry.cls.includes('squad-tag') && !isSel && !isHov) {
+        return { i, visible: false, isSel, isHov, prio: 0 }
+      }
       vec.copy(entry.worldPos).project(this.camera)
-      if (vec.z > 1 || vec.z < -1) return { i, visible: false, isSel, prio: 0 }
+      if (vec.z > 1 || vec.z < -1) return { i, visible: false, isSel, isHov, prio: 0 }
       const x = (vec.x * 0.5 + 0.5) * w
       const y = (-vec.y * 0.5 + 0.5) * h
-      if (x < -40 || x > w + 40 || y < -20 || y > h + 20) return { i, visible: false, isSel, prio: 0 }
-      const prio = isSel ? 100 : (entry.priority ?? 20)
-      return { i, visible: true, x, y, isSel, prio, entry }
+      if (x < 10 || x > w - 10 || y < 16 || y > h - 10) return { i, visible: false, isSel, isHov, prio: 0 }
+      const prio = isSel ? 120 : isHov ? 110 : (entry.priority ?? 20)
+      return { i, visible: true, x, y, isSel, isHov, prio, entry }
     })
 
-    // Priority-sorted screen-space AABB decluttering
     const sorted = projected.filter((p) => p.visible).sort((a, b) => b.prio - a.prio)
     const placed = []
     const visibleSet = new Set()
 
     for (const item of sorted) {
-      const boxW = Math.max(68, item.entry.text.length * 6.0 + 14)
+      const boxW = Math.min(200, Math.max(68, item.entry.text.length * 5.8 + 14))
       const boxH = 20
-      const left = item.x - boxW / 2
-      const right = item.x + boxW / 2
+      const clampedX = Math.max(boxW / 2 + 6, Math.min(w - boxW / 2 - 6, item.x))
+      const left = clampedX - boxW / 2
+      const right = clampedX + boxW / 2
       const top = item.y - boxH
       const bottom = item.y
+      item.clampedX = clampedX
       const overlaps = placed.some(
-        (r) => left < r.right + 4 && right > r.left - 4 && top < r.bottom + 3 && bottom > r.top - 3
+        (r) => left < r.right + 5 && right > r.left - 5 && top < r.bottom + 4 && bottom > r.top - 4
       )
-      if (!overlaps || item.isSel || item.entry.alwaysShow) {
+      if (!overlaps || item.isSel || item.isHov || (item.entry.alwaysShow && placed.length < 10)) {
         visibleSet.add(item.i)
         placed.push({ left, right, top, bottom })
       }
@@ -1029,7 +1340,7 @@ export class Scene3D {
         continue
       }
       el.style.display = 'block'
-      el.style.left = `${p.x.toFixed(1)}px`
+      el.style.left = `${(p.clampedX ?? p.x).toFixed(1)}px`
       el.style.top = `${p.y.toFixed(1)}px`
       el.textContent = p.entry.text
       el.className = `tag-3d ${p.entry.cls}${p.isSel ? ' selected' : ''}`
@@ -1049,7 +1360,7 @@ export class Scene3D {
 
     if (this.ramielHolder) {
       this.ramielHolder.rotation.y += dt * 0.45
-      this.ramielHolder.position.y = (this.ramielBaseY || 6.2) + Math.sin(elapsed * 1.5) * 0.25
+      this.ramielHolder.position.y = (this.ramielBaseY || 6.3) + Math.sin(elapsed * 1.5) * 0.25
     }
     if (this.psychoRing) {
       this.psychoRing.rotation.z -= dt * 0.35
@@ -1082,8 +1393,8 @@ export class Scene3D {
       )
       this.controls.target.set(0, 2.2, 0)
     } else if (this.flyTarget) {
-      this.camera.position.lerp(this.flyTarget.pos, 0.1)
-      this.controls.target.lerp(this.flyTarget.target, 0.1)
+      this.camera.position.lerp(this.flyTarget.pos, 0.12)
+      this.controls.target.lerp(this.flyTarget.target, 0.12)
       if (this.camera.position.distanceTo(this.flyTarget.pos) < 0.2) {
         this.flyTarget = null
       }
@@ -1096,9 +1407,14 @@ export class Scene3D {
 
   dispose() {
     this.disposed = true
+    if (this.failedLoadRetryTimer) {
+      clearTimeout(this.failedLoadRetryTimer)
+      this.failedLoadRetryTimer = null
+    }
     window.removeEventListener('resize', this._onResize)
     this.canvas.removeEventListener('pointermove', this._onPointerMove)
     this.canvas.removeEventListener('click', this._onClick)
+    this.canvas.removeEventListener('dblclick', this._onDblClick)
     this.canvas.removeEventListener('webglcontextlost', this._onContextLost)
     this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored)
     this.timer?.dispose?.()
@@ -1107,38 +1423,67 @@ export class Scene3D {
       disposeObject3D(root)
     }
     this.modelCache.clear()
+    this.envTarget?.dispose?.()
+    this.pmremGenerator?.dispose?.()
     this.controls?.dispose()
     this.renderer?.dispose()
   }
 }
 
 export class ForgePreview3D {
-  constructor(canvas) {
+  constructor(canvas, opts = {}) {
     this.canvas = canvas
     this.gltfLoader = new GLTFLoader()
     this.disposed = false
+    this.showEdges = opts.cadEdges !== false
+    this.wireframe = Boolean(opts.wireframe)
+    this.turntable = opts.turntable !== false
+    this.defaultCamPos = new THREE.Vector3(3.2, 2.4, 3.6)
+    this.defaultTarget = new THREE.Vector3(0, 0.9, 0)
+
     try {
-      this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })
+      this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true })
     } catch {
       return
     }
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.18
+
     this.scene = new THREE.Scene()
-    this.camera = new THREE.PerspectiveCamera(45, 2, 0.1, 100)
-    this.camera.position.set(3.2, 2.4, 3.6)
+    this.scene.background = new THREE.Color(0x050b18)
+
+    try {
+      this.pmremGenerator = new THREE.PMREMGenerator(this.renderer)
+      this.pmremGenerator.compileEquirectangularShader()
+      const roomEnv = new RoomEnvironment()
+      this.envTarget = this.pmremGenerator.fromScene(roomEnv, 0.04)
+      roomEnv.dispose()
+      this.scene.environment = this.envTarget.texture
+      this.scene.environmentIntensity = 1.15
+    } catch {
+      // ignore
+    }
+
+    this.camera = new THREE.PerspectiveCamera(44, 1.8, 0.05, 2000)
+    this.camera.position.copy(this.defaultCamPos)
     this.controls = new OrbitControls(this.camera, canvas)
     this.controls.enableDamping = true
-    this.controls.target.set(0, 0.9, 0)
+    this.controls.target.copy(this.defaultTarget)
 
-    this.scene.add(new THREE.AmbientLight(0xaaccff, 0.9))
-    const key = new THREE.DirectionalLight(0xffffff, 2.1)
-    key.position.set(4, 6, 4)
+    this.scene.add(new THREE.AmbientLight(0xb8dcff, 0.95))
+    const key = new THREE.DirectionalLight(0xffffff, 2.2)
+    key.position.set(6, 9, 6)
     this.scene.add(key)
-    const rim = new THREE.PointLight(0x00f0ff, 10, 20)
-    rim.position.set(-3, 2, -3)
+    const fill = new THREE.DirectionalLight(0x60a5fa, 0.95)
+    fill.position.set(-6, 4, -5)
+    this.scene.add(fill)
+    const rim = new THREE.PointLight(0x00f0ff, 14, 40)
+    rim.position.set(-4, 3, -4)
     this.scene.add(rim)
 
-    const grid = new THREE.GridHelper(6, 12, 0x00f0ff, 0x1e293b)
-    this.scene.add(grid)
+    this.grid = new THREE.GridHelper(6, 12, 0x00f0ff, 0x1e293b)
+    this.scene.add(this.grid)
 
     this.modelRoot = new THREE.Group()
     this.scene.add(this.modelRoot)
@@ -1146,10 +1491,36 @@ export class ForgePreview3D {
     this.tick()
   }
 
+  setCadEdges(enabled) {
+    this.showEdges = Boolean(enabled)
+    setCadEdgeVisibility(this.modelRoot, this.showEdges)
+  }
+
+  setWireframe(enabled) {
+    this.wireframe = Boolean(enabled)
+    this.modelRoot.traverse((obj) => {
+      if (obj.isMesh && obj.material && !obj.userData?.isCadEdge) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+        for (const m of mats) m.wireframe = this.wireframe
+      }
+    })
+  }
+
+  setTurntable(enabled) {
+    this.turntable = Boolean(enabled)
+  }
+
+  resetCamera() {
+    if (!this.camera || !this.controls) return
+    this.camera.position.copy(this.defaultCamPos)
+    this.controls.target.copy(this.defaultTarget)
+    this.controls.update()
+  }
+
   resize() {
     if (!this.renderer) return
     const w = Math.max(200, this.canvas.clientWidth || 360)
-    const h = Math.max(150, this.canvas.clientHeight || 210)
+    const h = Math.max(150, this.canvas.clientHeight || 240)
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(w, h, false)
@@ -1164,13 +1535,36 @@ export class ForgePreview3D {
       disposeObject3D(child)
       this.modelRoot.remove(child)
     }
-    this.modelRoot.add(gltf.scene)
+    const sceneObj = gltf.scene || new THREE.Group()
+    addCadEdgeOverlays(sceneObj, 0x7dd3fc, 0.42)
+    setCadEdgeVisibility(sceneObj, this.showEdges)
+    this.modelRoot.add(sceneObj)
+    this.setWireframe(this.wireframe)
+
+    // Auto-frame any model unit (m, cm, mm) cleanly
+    const box = new THREE.Box3().setFromObject(sceneObj)
+    if (!box.isEmpty()) {
+      const center = new THREE.Vector3()
+      const size = new THREE.Vector3()
+      box.getCenter(center)
+      box.getSize(size)
+      const maxDim = Math.max(0.5, size.x, size.y, size.z)
+      const dist = maxDim * 1.95
+      this.defaultTarget.copy(center)
+      this.defaultCamPos.set(center.x + dist * 0.72, center.y + dist * 0.48, center.z + dist * 0.78)
+      this.resetCamera()
+      this.grid.position.y = box.min.y
+      const gridScale = Math.max(0.5, maxDim / 2.2)
+      this.grid.scale.set(gridScale, 1, gridScale)
+    }
   }
 
   tick() {
     if (this.disposed || !this.renderer) return
     requestAnimationFrame(() => this.tick())
-    this.modelRoot.rotation.y += 0.008
+    if (this.turntable) {
+      this.modelRoot.rotation.y += 0.008
+    }
     this.controls.update()
     this.renderer.render(this.scene, this.camera)
   }
@@ -1178,6 +1572,8 @@ export class ForgePreview3D {
   dispose() {
     this.disposed = true
     if (this.scene) disposeObject3D(this.scene)
+    this.envTarget?.dispose?.()
+    this.pmremGenerator?.dispose?.()
     this.controls?.dispose()
     this.renderer?.dispose()
   }

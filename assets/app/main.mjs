@@ -21,6 +21,8 @@ const ROUTE_MAP = {
   'hq3d.getBlueprintSource': '/api/sculta/source',
   'hq3d.compileSculta': '/api/sculta/compile',
   'hq3d.exportSculta': '/api/sculta/export',
+  'hq3d.studioAction': '/api/sculta/studio',
+  'hq3d.studioSpec': '/api/sculta/spec',
   'hq3d.getBotDetail': '/api/bot-detail',
   'hq3d.updateBotSoul': '/api/bot/soul',
   'hq3d.sendBotMessage': '/api/bot/send',
@@ -65,7 +67,11 @@ async function readApiResponse(r) {
 
 async function apiRequest(method, payload = {}) {
   if (orca && orca.plugin && typeof orca.plugin.request === 'function') {
-    return orca.plugin.request(method, payload)
+    const res = await orca.plugin.request(method, payload)
+    if (res && typeof res === 'object' && 'output' in res && Object.keys(res).length === 1) {
+      return res.output
+    }
+    return res
   }
   if (!wallToken) {
     throw new Error('Orca bridge and wall token unavailable')
@@ -123,19 +129,74 @@ async function runUiAction(fn) {
 }
 
 let latestSnap = null
-const armedRexDecisions = new Set()
+let activeView = 'theater'
+let themeSeq = 0
+let themeLock = null // { seq, mode, until }
+const armedHudRex = new Set()
 
 const canvas = document.getElementById('scene-canvas')
 const labelsEl = document.getElementById('scene-labels')
+const drawerEl = document.getElementById('command-drawer')
 const drawerBody = document.getElementById('drawer-body')
-const drawerTabs = document.getElementById('drawer-tabs')
+const drawerTabs = document.getElementById('drawer-quick-tabs')
+const fleetViewBody = document.getElementById('fleet-view-body')
+const rexViewBody = document.getElementById('rex-view-body')
+const studioViewBody = document.getElementById('studio-view-body')
+const hoverPillEl = document.getElementById('hover-pill')
 
-const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, () => refreshNow())
+function setActiveView(view) {
+  if (!['theater', 'fleet', 'rex', 'studio'].includes(view)) return
+  activeView = view
+  for (const tab of document.querySelectorAll('#view-nav [data-view]')) {
+    tab.classList.toggle('active', tab.dataset.view === view)
+  }
+  for (const pane of document.querySelectorAll('.view-pane')) {
+    pane.classList.toggle('active', pane.id === `view-${view}`)
+  }
+  document.getElementById('btn-toggle-drawer').style.display = view === 'theater' ? '' : 'none'
+  drawer.setActiveView(view)
+  if (view === 'theater') {
+    setTimeout(() => scene.handleResize(), 60)
+  }
+}
+
+function setDrawerCollapsed(collapsed) {
+  drawerEl.classList.toggle('collapsed', collapsed)
+  document.getElementById('btn-toggle-drawer').classList.toggle('active', !collapsed)
+  setTimeout(() => scene.handleResize(), 180)
+}
+
+// In narrow Orca sidebars (<= 760px), start with Inspector collapsed so 3D Theater breathes
+if (window.innerWidth <= 760) {
+  setDrawerCollapsed(true)
+}
+
+const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, () => refreshNow(), {
+  onOpenView: (v) => setActiveView(v),
+  onOpenIntent: () => openIntentModal()
+})
+drawer.bindViewContainers({
+  fleetEl: fleetViewBody,
+  rexEl: rexViewBody,
+  studioEl: studioViewBody
+})
 
 const scene = new Scene3D(canvas, labelsEl, apiRequest, {
   onSelect: (pick) => {
-    document.getElementById('selected-label').textContent = `${String(pick.kind || 'NODE').toUpperCase()} · ${pick.botName || pick.id}`
+    const label = `${String(pick.kind || 'NODE').toUpperCase()} · ${pick.botName || pick.label || pick.id}`
+    document.getElementById('selected-label').textContent = label
+    if (drawerEl.classList.contains('collapsed')) {
+      setDrawerCollapsed(false)
+    }
     drawer.selectEntity(pick)
+  },
+  onHover: (pick) => {
+    if (!pick) {
+      hoverPillEl.style.display = 'none'
+      return
+    }
+    hoverPillEl.style.display = 'block'
+    hoverPillEl.textContent = `${String(pick.kind || 'NODE').toUpperCase()} · ${pick.botName || pick.label || pick.id}`
   },
   onWebGlError: () => {
     document.getElementById('webgl-fallback').classList.add('visible')
@@ -145,112 +206,164 @@ const scene = new Scene3D(canvas, labelsEl, apiRequest, {
   }
 })
 
-function applySnapshot(snap) {
-  if (!snap) return
-  latestSnap = snap
-  document.body.className = `theme-${snap.themeMode || 'hybrid'}`
+function applyThemeVisuals(mode) {
+  document.body.className = `theme-${mode || 'hybrid'}`
   for (const b of document.querySelectorAll('#theme-buttons [data-theme]')) {
-    b.classList.toggle('active', b.dataset.theme === snap.themeMode)
+    b.classList.toggle('active', b.dataset.theme === mode)
   }
+}
+
+function applySnapshot(rawSnap) {
+  if (!rawSnap) return
+  const snap = { ...rawSnap }
+
+  // Guard against transient stale-poll flicker during rapid doctrine switching
+  if (themeLock) {
+    if (Date.now() < themeLock.until && snap.themeMode !== themeLock.mode) {
+      snap.themeMode = themeLock.mode
+    } else if (snap.themeMode === themeLock.mode || Date.now() >= themeLock.until) {
+      themeLock = null
+    }
+  }
+
+  latestSnap = snap
+  applyThemeVisuals(snap.themeMode || 'hybrid')
 
   const s = snap.summary || {}
   const defconEl = document.getElementById('defcon-badge')
   defconEl.textContent = `DEFCON ${s.defcon ?? 5}`
   defconEl.className = `defcon-badge d${s.defcon ?? 5}`
 
-  document.getElementById('kpi-bots').textContent = `${s.workingBots ?? 0}/${s.totalBots ?? 0}`
-  document.getElementById('kpi-hosts').textContent = `${s.onlineHosts ?? 0}/${s.totalHosts ?? 0}`
-  document.getElementById('kpi-pods').textContent = `${s.activeWorkers ?? 0}`
-  document.getElementById('kpi-ny').textContent = `${s.needsYouCount ?? 0}`
-  document.getElementById('kpi-rex').textContent = snap.rex?.rexAvailable ? `${snap.rex.totalSessions}S/${snap.rex.totalBlocks}B` : 'OFF'
-  const ko = snap.knowledgeOrbit
-  const orbitTotal = (ko?.memory?.botCount ?? 0) + (ko?.skills?.installedCount ?? 0) + (ko?.skills?.globalCount ?? 0) + (ko?.mcp?.globalCount ?? 0)
-  document.getElementById('kpi-orbit').textContent = `${orbitTotal}`
+  document.getElementById('kpi-working').textContent = `${s.workingBots ?? 0}/${s.totalBots ?? 0} Working`
+  document.getElementById('kpi-hosts').textContent = `${s.onlineHosts ?? 0}/${s.totalHosts ?? 0} Hosts`
+  document.getElementById('kpi-ny').textContent = `${s.needsYouCount ?? 0} Need Me`
+
+  const blockedRexCount = snap.rex?.oscCounts?.blocked ?? 0
+  const rexBtn = document.getElementById('attn-rexblocked')
+  if (blockedRexCount > 0) {
+    rexBtn.style.display = ''
+    document.getElementById('kpi-rex-blocked').textContent = `${blockedRexCount} Rex Wait`
+  } else {
+    rexBtn.style.display = 'none'
+  }
 
   scene.updateSnapshot(snap)
   drawer.setSnapshot(snap)
-  renderBottomStrip(snap)
+  renderLiveOpsHud(snap)
   syncIntentModalTargets(snap)
-  if (document.getElementById('rex-modal').classList.contains('open')) {
-    renderRexModal(snap)
-  }
 }
 
-function renderBottomStrip(snap) {
-  const feedEl = document.getElementById('ops-feed-list')
-  const alertsEl = document.getElementById('alert-desk-list')
+function renderLiveOpsHud(snap) {
+  const body = document.getElementById('live-ops-body')
+  if (!body || !snap) return
 
-  feedEl.innerHTML = (snap.opsFeed || []).slice(0, 14).map((e) => `
-    <div class="feed-row">
-      <span class="badge ${e.severity === 'crit' ? 'crit' : e.severity === 'warn' ? 'warn' : e.severity === 'ok' ? 'ok' : ''}">${esc(e.category.toUpperCase())}</span>
-      <span style="flex:1">${esc(e.message)}</span>
-      <span class="badge">${new Date(e.ts).toLocaleTimeString()}</span>
-    </div>
-  `).join('') || '<span class="badge">No fleet transitions yet</span>'
-
+  const activeBots = (snap.bots || []).filter((b) => b.state === 'working')
+  const needsYou = snap.needsYou || []
   const blockedRex = []
   for (const h of snap.hosts || []) {
     for (const b of h.rex?.blocks || []) {
       if (b.oscState === 'blocked') blockedRex.push({ host: h.id, block: b })
     }
   }
+  const hosts = snap.hosts || []
 
-  const nyHtml = (snap.needsYou || []).map((ny) => `
-    <div class="feed-row">
-      <span class="badge warn">NEED ME</span>
-      <span style="flex:1"><strong>${esc(ny.bot)}</strong>: ${esc(ny.title)}</span>
-      <button class="btn ok" data-open-ny="${esc(ny.bot)}" data-ny-chat="${esc(ny.chatId || '')}" data-ny-ws="${esc(ny.workspaceId || '')}" data-ny-term="${esc(ny.terminalId || '')}">OPEN</button>
-    </div>
-  `).join('')
+  const botsHtml = activeBots.length > 0
+    ? activeBots.slice(0, 4).map((b) => `
+        <div class="hud-row">
+          <div style="min-width:0;flex:1">
+            <div style="font-weight:600;color:#c7ffe8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.name)}${typeof b.progressPct === 'number' ? ` · ${b.progressPct}%` : ''}</div>
+            ${b.activeSessionTitle ? `<div style="font-size:9.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.activeSessionTitle)}</div>` : ''}
+          </div>
+          <button class="btn sm ok" data-hud-open-bot="${esc(b.name)}">Open</button>
+        </div>
+      `).join('')
+    : `<div class="hud-row"><span>All ${snap.summary?.totalBots ?? 0} Bots standing by</span><button class="btn sm" id="hud-btn-mission">+ Mission</button></div>`
 
-  const rexHtml = blockedRex.map(({ host, block }) => {
-    const armed = armedRexDecisions.has(block.blockId)
+  const alertsHtml = [
+    ...needsYou.slice(0, 2).map((ny) => `
+      <div class="hud-row" style="border-left:2px solid var(--warn)">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(ny.bot)}</strong>: ${esc(ny.title)}</span>
+        <button class="btn warn sm" data-hud-ny="${esc(ny.bot)}" data-hud-chat="${esc(ny.chatId || '')}">Resolve</button>
+      </div>
+    `),
+    ...blockedRex.slice(0, 2).map(({ host, block }) => {
+      const armed = armedHudRex.has(block.blockId)
+      return `
+        <div class="hud-row" style="border-left:2px solid var(--crit)">
+          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(host)}: ${esc(block.oscTitle || block.label)}</span>
+          ${!armed
+            ? `<button class="btn warn sm" data-hud-arm="${esc(block.blockId)}">Arm</button>`
+            : `<button class="btn ok sm" data-hud-dec="approve" data-hud-h="${esc(host)}" data-hud-b="${esc(block.blockId)}">y</button>
+               <button class="btn crit sm" data-hud-dec="deny" data-hud-h="${esc(host)}" data-hud-b="${esc(block.blockId)}">n</button>`}
+        </div>
+      `
+    })
+  ].join('')
+
+  const hostsHtml = hosts.slice(0, 4).map((h) => {
+    const m = h.metrics
+    const cpu = Math.min(100, Math.round(m?.cpuPct ?? 0))
+    const gpu = m?.gpu ? Math.min(100, Math.round(m.gpu.utilPct)) : null
+    const vram = m?.gpu?.vramTotalMiB ? Math.round((m.gpu.vramUsedMiB / m.gpu.vramTotalMiB) * 100) : null
     return `
-      <div class="feed-row">
-        <span class="badge crit">REX WAIT</span>
-        <span style="flex:1">${esc(host)}: ${esc(block.oscTitle || block.label)}</span>
-        ${!armed
-          ? `<button class="btn warn" data-arm-rex="${esc(block.blockId)}">ARM</button>`
-          : `<div class="row">
-               <button class="btn ok" data-rex-dec="approve" data-rex-host="${esc(host)}" data-rex-blk="${esc(block.blockId)}">APPROVE</button>
-               <button class="btn crit" data-rex-dec="deny" data-rex-host="${esc(host)}" data-rex-blk="${esc(block.blockId)}">DENY</button>
-             </div>`
-        }
+      <div class="metric-line" style="cursor:pointer" data-hud-host="${esc(h.id)}">
+        <div class="metric-label">
+          <span>${esc(h.label)}</span>
+          <span>CPU ${cpu}%${gpu != null ? ` · GPU ${gpu}% · VRAM ${vram}%` : ''}</span>
+        </div>
+        <div class="meter ${cpu >= 85 ? 'over' : ''}"><span style="width:${cpu}%"></span></div>
       </div>
     `
   }).join('')
 
-  alertsEl.innerHTML = (nyHtml + rexHtml) || '<span class="badge ok">All clear · 0 Needs You · 0 Blocked Rex terminals</span>'
+  body.innerHTML = `
+    <div class="hud-sub-title">Active Missions (${activeBots.length})</div>
+    ${botsHtml}
+    ${alertsHtml ? `<div class="hud-sub-title">Decisions Needed</div>${alertsHtml}` : ''}
+    <div class="hud-sub-title">Hosts Pulse (${hosts.filter((h) => h.online).length}/${hosts.length})</div>
+    ${hostsHtml}
+  `
 
-  for (const el of alertsEl.querySelectorAll('[data-open-ny]')) {
+  body.querySelector('#hud-btn-mission')?.addEventListener('click', () => openIntentModal())
+  for (const el of body.querySelectorAll('[data-hud-open-bot]')) {
     el.addEventListener('click', () => runUiAction(async () => {
-      const res = await apiRequest('hq3d.openNeedsYou', {
-        botName: el.dataset.openNy,
-        chatId: el.dataset.nyChat,
-        workspaceId: el.dataset.nyWs,
-        terminalId: el.dataset.nyTerm
-      })
+      const res = await apiRequest('hq3d.openBotChat', { botName: el.dataset.hudOpenBot })
+      showToast(res?.detail || 'Opened Bot chat')
+    }))
+  }
+  for (const el of body.querySelectorAll('[data-hud-ny]')) {
+    el.addEventListener('click', () => runUiAction(async () => {
+      const res = await apiRequest('hq3d.openNeedsYou', { botName: el.dataset.hudNy, chatId: el.dataset.hudChat })
       showToast(res?.detail || 'Opened')
     }))
   }
-  for (const el of alertsEl.querySelectorAll('[data-arm-rex]')) {
+  for (const el of body.querySelectorAll('[data-hud-arm]')) {
     el.addEventListener('click', () => {
-      armedRexDecisions.add(el.dataset.armRex)
-      renderBottomStrip(latestSnap)
+      armedHudRex.add(el.dataset.hudArm)
+      renderLiveOpsHud(latestSnap)
     })
   }
-  for (const el of alertsEl.querySelectorAll('[data-rex-dec]')) {
+  for (const el of body.querySelectorAll('[data-hud-dec]')) {
     el.addEventListener('click', () => runUiAction(async () => {
       const res = await apiRequest('hq3d.rexAction', {
         action: 'sendDecision',
-        host: el.dataset.rexHost,
-        blockId: el.dataset.rexBlk,
-        decision: el.dataset.rexDec
+        host: el.dataset.hudH,
+        blockId: el.dataset.hudB,
+        decision: el.dataset.hudDec
       })
-      armedRexDecisions.delete(el.dataset.rexBlk)
+      armedHudRex.delete(el.dataset.hudB)
       showToast(res?.detail || 'Decision sent')
       refreshNow()
     }))
+  }
+  for (const el of body.querySelectorAll('[data-hud-host]')) {
+    el.addEventListener('click', () => {
+      const h = hosts.find((x) => x.id === el.dataset.hudHost)
+      if (h) {
+        if (drawerEl.classList.contains('collapsed')) setDrawerCollapsed(false)
+        drawer.selectEntity({ kind: 'host', id: h.id, label: h.label })
+      }
+    })
   }
 }
 
@@ -268,60 +381,9 @@ function syncIntentModalTargets(snap) {
   }
 }
 
-function renderRexModal(snap) {
-  const body = document.getElementById('rex-modal-body')
-  const rex = snap.rex
-  if (!rex?.rexAvailable) {
-    body.innerHTML = `<div class="card"><span class="badge warn">No live Rex server detected. Mode: ${esc(rex?.mode || 'auto')}</span>
-      <button class="btn ok" id="btn-launch-local-rex">+ LAUNCH LOCAL REX SESSION</button></div>`
-    body.querySelector('#btn-launch-local-rex')?.addEventListener('click', () => runUiAction(async () => {
-      const res = await apiRequest('hq3d.rexAction', { action: 'launchTerm', host: 'local' })
-      showToast(res?.detail || 'Launched')
-      refreshNow()
-    }))
-    return
-  }
-  const savingsLabel = rex.tokenSavingsPct != null ? `~${rex.tokenSavingsPct}%` : 'N/A'
-  body.innerHTML = `
-    <div class="row">
-      <span class="badge ok">SESSIONS: ${rex.totalSessions}</span>
-      <span class="badge">BLOCKS: ${rex.totalBlocks}</span>
-      <span class="badge">RESTORE TRUST: ${rex.restorePct ?? 0}%</span>
-      <span class="badge ok">TOKEN SAVINGS: ${savingsLabel}</span>
-    </div>
-    ${(snap.hosts || []).filter((h) => h.rex?.available).map((h) => `
-      <div class="card">
-        <div class="card-title">
-          <span>${esc(h.label)} (${h.rex.sessionCount}S / ${h.rex.blockCount}B)</span>
-          <button class="btn ok" data-rex-new="${esc(h.id)}">+ REX TERM</button>
-        </div>
-        ${(h.rex.blocks || []).slice(0, 8).map((b) => `
-          <div class="feed-row">
-            <span>${esc(b.label)} · ${esc(b.oscState || 'idle')}</span>
-            <button class="btn" data-rex-open="${esc(b.sessionId)}" data-rex-blk="${esc(b.blockId)}" data-rex-h="${esc(h.id)}">ATTACH</button>
-          </div>
-        `).join('')}
-      </div>
-    `).join('')}
-  `
-  for (const el of body.querySelectorAll('[data-rex-new]')) {
-    el.addEventListener('click', () => runUiAction(async () => {
-      const res = await apiRequest('hq3d.rexAction', { action: 'launchTerm', host: el.dataset.rexNew })
-      showToast(res?.detail || 'Launched')
-      refreshNow()
-    }))
-  }
-  for (const el of body.querySelectorAll('[data-rex-open]')) {
-    el.addEventListener('click', () => runUiAction(async () => {
-      const res = await apiRequest('hq3d.rexAction', {
-        action: 'openSession',
-        host: el.dataset.rexH,
-        sessionId: el.dataset.rexOpen,
-        blockId: el.dataset.rexBlk
-      })
-      showToast(res?.detail || 'Attached')
-    }))
-  }
+function openIntentModal() {
+  if (latestSnap) syncIntentModalTargets(latestSnap)
+  document.getElementById('intent-modal').classList.add('open')
 }
 
 async function refreshNow() {
@@ -335,23 +397,56 @@ async function refreshNow() {
 
 function switchThemeDoctrine(next) {
   if (!next) return
+  const seq = ++themeSeq
+  themeLock = { seq, mode: next, until: Date.now() + 3500 }
   if (latestSnap) latestSnap.themeMode = next
-  document.body.className = `theme-${next}`
-  for (const b of document.querySelectorAll('#theme-buttons [data-theme]')) {
-    b.classList.toggle('active', b.dataset.theme === next)
-  }
+  applyThemeVisuals(next)
   scene.applyDoctrine(next)
   runUiAction(async () => {
     await apiRequest('hq3d.setThemeMode', { themeMode: next })
-    refreshNow()
+    if (seq === themeSeq) {
+      await refreshNow()
+    }
   })
 }
 
-// Wire HUD controls
+// Wire View Navigation
+for (const tab of document.querySelectorAll('#view-nav [data-view]')) {
+  tab.addEventListener('click', () => setActiveView(tab.dataset.view))
+}
+
+// Wire Attention Summary Chips
+document.getElementById('attn-working').addEventListener('click', () => setActiveView('fleet'))
+document.getElementById('attn-hosts').addEventListener('click', () => setActiveView('fleet'))
+document.getElementById('attn-rexblocked').addEventListener('click', () => setActiveView('rex'))
+document.getElementById('attn-needme').addEventListener('click', () => {
+  const firstNy = latestSnap?.needsYou?.[0]
+  if (!firstNy) {
+    setActiveView('fleet')
+    return
+  }
+  runUiAction(async () => {
+    const res = await apiRequest('hq3d.openNeedsYou', {
+      botName: firstNy.bot,
+      chatId: firstNy.chatId || '',
+      workspaceId: firstNy.workspaceId || '',
+      terminalId: firstNy.terminalId || ''
+    })
+    showToast(res?.detail || `Opened ${firstNy.bot}`)
+  })
+})
+
+// Wire Live Ops HUD Collapse
+document.getElementById('live-ops-toggle').addEventListener('click', () => {
+  const hud = document.getElementById('live-ops-hud')
+  hud.classList.toggle('collapsed')
+  document.getElementById('live-ops-caret').textContent = hud.classList.contains('collapsed') ? '+' : '−'
+})
+
+// Wire HUD Controls
 for (const btn of document.querySelectorAll('#theme-buttons [data-theme]')) {
   btn.addEventListener('click', () => switchThemeDoctrine(btn.dataset.theme))
 }
-
 for (const btn of document.querySelectorAll('#cam-buttons [data-cam]')) {
   btn.addEventListener('click', () => {
     const active = scene.setCameraPreset(btn.dataset.cam)
@@ -359,18 +454,14 @@ for (const btn of document.querySelectorAll('#cam-buttons [data-cam]')) {
   })
 }
 document.getElementById('btn-focus').addEventListener('click', () => scene.focusSelected())
+document.getElementById('btn-cad-edges').addEventListener('click', (e) => {
+  const next = !scene.showCadEdges
+  scene.setShowCadEdges(next)
+  e.currentTarget.classList.toggle('active', next)
+})
 document.getElementById('btn-refresh').addEventListener('click', () => refreshNow())
-document.getElementById('btn-forge').addEventListener('click', () => {
-  document.getElementById('command-drawer').classList.remove('collapsed')
-  drawer.setTab('forge')
-})
 document.getElementById('btn-toggle-drawer').addEventListener('click', () => {
-  document.getElementById('command-drawer').classList.toggle('collapsed')
-  setTimeout(() => scene.handleResize(), 200)
-})
-document.getElementById('btn-toggle-bottom').addEventListener('click', () => {
-  document.getElementById('hud-bottom').classList.toggle('collapsed')
-  setTimeout(() => scene.handleResize(), 150)
+  setDrawerCollapsed(!drawerEl.classList.contains('collapsed'))
 })
 document.getElementById('btn-wall').addEventListener('click', () => runUiAction(async () => {
   const out = await apiRequest('hq3d.openFullscreenWall', {})
@@ -379,10 +470,7 @@ document.getElementById('btn-wall').addEventListener('click', () => runUiAction(
 
 // Intent Modal [K]
 const intentModal = document.getElementById('intent-modal')
-document.getElementById('btn-intent').addEventListener('click', () => {
-  if (latestSnap) syncIntentModalTargets(latestSnap)
-  intentModal.classList.add('open')
-})
+document.getElementById('btn-intent').addEventListener('click', openIntentModal)
 document.getElementById('close-intent').addEventListener('click', () => intentModal.classList.remove('open'))
 document.getElementById('intent-target-type').addEventListener('change', () => {
   if (latestSnap) syncIntentModalTargets(latestSnap)
@@ -406,21 +494,18 @@ document.getElementById('send-intent').addEventListener('click', () => runUiActi
   showToast(res?.ok ? 'Intent dispatched' : res?.detail || 'Dispatch failed')
 }))
 
-// Rex Modal [W]
-const rexModal = document.getElementById('rex-modal')
-document.getElementById('btn-rex-modal').addEventListener('click', () => {
-  if (latestSnap) renderRexModal(latestSnap)
-  rexModal.classList.add('open')
-})
-document.getElementById('close-rex').addEventListener('click', () => rexModal.classList.remove('open'))
+// Help Modal [?]
+const helpModal = document.getElementById('help-modal')
+document.getElementById('btn-help').addEventListener('click', () => helpModal.classList.add('open'))
+document.getElementById('close-help').addEventListener('click', () => helpModal.classList.remove('open'))
 
-// 1080p Recording with MIME negotiation & safe error handling
+// 1080p Video Recording
 let mediaRec = null
 const recBtn = document.getElementById('btn-rec')
 recBtn.addEventListener('click', () => runUiAction(async () => {
   if (mediaRec && mediaRec.state === 'recording') {
     mediaRec.stop()
-    recBtn.textContent = 'REC 1080P'
+    recBtn.textContent = 'REC'
     recBtn.classList.remove('crit')
     return
   }
@@ -453,9 +538,9 @@ recBtn.addEventListener('click', () => runUiAction(async () => {
     }
   }
   mediaRec.start()
-  recBtn.textContent = 'STOP REC'
+  recBtn.textContent = 'STOP'
   recBtn.classList.add('crit')
-  showToast('Recording 3D Command Theater...')
+  showToast('Recording 3D Theater...')
 }))
 
 // Keyboard shortcuts
@@ -464,7 +549,7 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
     if (e.key === 'Escape') {
       intentModal.classList.remove('open')
-      rexModal.classList.remove('open')
+      helpModal.classList.remove('open')
     }
     return
   }
@@ -475,16 +560,13 @@ window.addEventListener('keydown', (e) => {
   else if (e.key === '5') scene.setCameraPreset('tour')
   else if (e.key.toLowerCase() === 'f') scene.focusSelected()
   else if (e.key.toLowerCase() === 'r') refreshNow()
-  else if (e.key.toLowerCase() === 'm') {
-    document.getElementById('command-drawer').classList.remove('collapsed')
-    drawer.setTab('forge')
-  } else if (e.key.toLowerCase() === 'k') {
+  else if (e.key.toLowerCase() === 'm') setActiveView('studio')
+  else if (e.key.toLowerCase() === 'w') setActiveView('rex')
+  else if (e.key.toLowerCase() === 'k') {
     e.preventDefault()
-    if (latestSnap) syncIntentModalTargets(latestSnap)
-    intentModal.classList.add('open')
-  } else if (e.key.toLowerCase() === 'w') {
-    if (latestSnap) renderRexModal(latestSnap)
-    rexModal.classList.add('open')
+    openIntentModal()
+  } else if (e.key === '?') {
+    helpModal.classList.add('open')
   } else if (e.key.toLowerCase() === 't') {
     const order = ['hybrid', 'gundam', 'eva']
     const cur = latestSnap?.themeMode || 'hybrid'
@@ -492,7 +574,7 @@ window.addEventListener('keydown', (e) => {
     switchThemeDoctrine(next)
   } else if (e.key === 'Escape') {
     intentModal.classList.remove('open')
-    rexModal.classList.remove('open')
+    helpModal.classList.remove('open')
   }
 })
 
