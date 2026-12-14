@@ -6,14 +6,20 @@ Standalone 3D Orca plugin (`v0.2.0`) powered by **`sculta-3d`** (pure-Rust headl
 
 ## Showcase
 
-### Gundam UC Doctrine — Mecha Hangar Close-Up & Psycho-Frame Telemetry
-![Gundam UC Doctrine — Mecha Hangar Close-Up & Psycho-Frame Telemetry](./assets/screenshot-gundam.webp)
+### Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief
+![Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief](./assets/cover.webp)
 
-### EVA NERV Doctrine — Central Dogma Alert Grid & Bots/Teams Squad Manager
-![EVA NERV Doctrine — Central Dogma Alert Grid & Bots/Teams Squad Manager](./assets/screenshot-eva.webp)
+### Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges
+![Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges](./assets/screenshot-gundam.webp)
 
-### Sculta-Pipe 3D Mecha Forge — Sub-10ms Pure-Rust WASM CAD & Live GLB/STL/STEP Export
-![Sculta-Pipe 3D Mecha Forge — Sub-10ms Pure-Rust WASM CAD & Live GLB/STL/STEP Export](./assets/screenshot-forge.webp)
+### Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid
+![Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid](./assets/screenshot-eva.webp)
+
+### Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions
+![Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions](./assets/screenshot-rex.webp)
+
+### Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export
+![Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export](./assets/screenshot-forge.webp)
 
 ## Key Capabilities (`v0.2.0`)
 
