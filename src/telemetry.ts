@@ -1347,11 +1347,12 @@ export function discoverHostDescriptors(params: {
       if (c.connected !== false) directMatch.hintedOnline = true
       continue
     }
-    if (/mac/i.test(cname) && macEnvHosts.length >= 1) {
-      // Deduplicate GUI client alias (e.g. "<User>'s Macbook") into an existing paired macOS environment carrier
+    if ((/mac/i.test(cname) || /darwin|mac/i.test(c.platform || '')) && macEnvHosts.length >= 1) {
+      // Deduplicate GUI client alias (e.g. "<User>'s Macbook" or Darwin client) into a paired macOS environment carrier
       const targetEnv =
         macEnvHosts.find((e) => /macbook/i.test(e.id) && /macbook/i.test(cname)) ||
-        (macEnvHosts.length === 1 ? macEnvHosts[0] : null)
+        macEnvHosts.find((e) => /mini/i.test(e.id) && /mini/i.test(cname)) ||
+        macEnvHosts[0]
       if (targetEnv) {
         byNormKey.set(normalizeHostKey(cname), targetEnv)
         for (const a of aliases) byNormKey.set(normalizeHostKey(a), targetEnv)
@@ -1418,6 +1419,33 @@ export function discoverHostDescriptors(params: {
   return [...new Set(byNormKey.values())]
 }
 
+export function sanitizeActiveTitle(raw: unknown): string | null {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return null
+  let extracted = trimmed
+  // 1) Orca agent mail envelopes ("──── From: ... \nSubject: ...")
+  if (/(?:^|\n|\s)────\s*From:/i.test(extracted) || /^From:\s*\S/i.test(extracted)) {
+    const subjMatch = extracted.match(/(?:^|[\r\n]|\s)Subject:\s*([^\r\n]+)/i)
+    if (subjMatch?.[1]?.trim()) {
+      extracted = subjMatch[1].trim()
+    }
+  }
+  // 2) Orca dispatched worker preamble ("You are working inside Orca, a multi-agent IDE. ... === TASK ===")
+  if (/^You are working inside Orca,\s*a multi-agent IDE\./i.test(extracted) && extracted.includes('=== TASK ===')) {
+    const afterTask = extracted.split('=== TASK ===').slice(1).join('=== TASK ===')
+    const firstMeaningful = afterTask
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && !/^[-=]{3,}$/.test(line))
+    if (firstMeaningful) {
+      extracted = firstMeaningful.replace(/^#+\s*/, '').trim()
+    }
+  }
+  const normalized = extracted.replace(/\s+/g, ' ').trim()
+  if (!normalized) return null
+  return redactSecrets(normalized).slice(0, 140)
+}
+
 export function isBotTurnActiveState(raw: string | null | undefined): boolean {
   const s = String(raw || '').toLowerCase().trim()
   return s === 'working' || s === 'running' || s === 'active' || s === 'busy' || s === 'in_progress' || s === 'started'
@@ -1453,7 +1481,7 @@ export function extractWorktreeAgentActivity(ps: RawWorktreePs): {
   return {
     active: psActive || agentActive,
     blocked,
-    title: title ? redactSecrets(String(title).slice(0, 140)) : null,
+    title: title ? sanitizeActiveTitle(title) : null,
     toolName: activeAgent?.toolName || null,
     agent: activeAgent?.agentType || activeAgent?.agent || null,
     lastActivityAt

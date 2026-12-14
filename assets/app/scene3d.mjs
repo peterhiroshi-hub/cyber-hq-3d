@@ -1445,8 +1445,11 @@ export class Scene3D {
       const boxW = Math.min(260, Math.max(72, item.entry.text.length * 6.6 + 18))
       const boxH = 20
       const clampedX = Math.max(boxW / 2 + 12, Math.min(w - boxW / 2 - 12, item.x))
-      const inBottomCamPillBand = Math.abs(clampedX - w / 2) < 175
-      const maxLabelY = inBottomCamPillBand ? Math.max(44, h - 56) : h - 14
+      const narrow = w <= 780
+      const camPillHalfBand = narrow ? w * 0.48 : 175
+      const inBottomCamPillBand = Math.abs(clampedX - w / 2) < camPillHalfBand
+      const bottomSafe = narrow ? 96 : 56
+      const maxLabelY = inBottomCamPillBand ? Math.max(44, h - bottomSafe) : h - (narrow ? 28 : 14)
       const clampedY = Math.max(24, Math.min(maxLabelY, item.y))
       item.y = clampedY
       const left = clampedX - boxW / 2

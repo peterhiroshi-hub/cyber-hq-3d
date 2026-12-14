@@ -32,6 +32,7 @@ import {
   extractWorktreeAgentActivity,
   isWorkerStalled,
   resolveBin,
+  sanitizeActiveTitle,
   unwrapOrcaCliEnvelope
 } from './telemetry.ts'
 import { CyberHq3dRuntime, buildPanelPushSnapshot } from './worker.ts'
@@ -1244,21 +1245,40 @@ fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group
         { name: 'stale-ssh-box', kind: 'ssh', status: 'offline' }
       ],
       botClients: [
-        { id: 'client-1', name: 'Ops Laptop', platform: 'darwin', onClient: 'client-1', connected: true }
+        { id: 'client-1', name: 'Ops Laptop', platform: 'darwin', onClient: 'client-1', connected: true },
+        { id: 'client-2', name: 'Ops MacBook', onClient: 'client-2', connected: true }
       ],
       discoveredRexHosts: [],
       sshTargets: {},
       hubRelays: {}
     })
     const hostIds = hosts.map((h) => h.id)
-    assert.ok(hostIds.includes('macbook-dev'))
-    assert.ok(hostIds.includes('gpu-worker-01'))
-    assert.equal(hostIds.includes('github.com'), false)
-    assert.equal(hostIds.includes('gitlab.com'), false)
-    assert.equal(hostIds.includes('colima'), false)
-    assert.equal(hostIds.includes('lima-default'), false)
-    assert.equal(hostIds.includes('stale-ssh-box'), false)
-    assert.equal(hostIds.some((id) => id.includes('ops-laptop')), false)
+    assert.deepEqual(hostIds, ['macbook-dev', 'gpu-worker-01'])
+
+    // 1b) sanitizeActiveTitle strips Orca mail envelopes & task preambles
+    assert.equal(
+      sanitizeActiveTitle('──── From: peer:peerconv_1\nTo: self\nSubject: Ship R3 telemetry polish\n\nBody lines here'),
+      'Ship R3 telemetry polish'
+    )
+    assert.equal(
+      sanitizeActiveTitle(
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n...\n=== TASK ===\n# R3 Final Surgical Fix (`feat/v020`, Item #1023)\n\nDetails'
+      ),
+      'R3 Final Surgical Fix (`feat/v020`, Item #1023)'
+    )
+    const psExtracted = extractWorktreeAgentActivity({
+      workspaceId: 'wt-mail',
+      path: '/tmp/wt-mail',
+      status: 'working',
+      agents: [
+        {
+          state: 'working',
+          lastAsked: '──── From: peer:peerconv_abc\nSubject: Review PR #42 with token=sk-live-secret123456\n\nPlease review.'
+        }
+      ]
+    })
+    assert.equal(psExtracted.title?.startsWith('Review PR #42'), true)
+    assert.equal(containsUnredactedSecret(psExtracted.title || ''), false)
 
     // 2) buildPanelPushSnapshot keeps bloated snapshots <200 KiB and triggers refreshRequired fallback above 220 KiB
     const makeWorker = (idx: number, state: WorkerNodeInfo['state']): WorkerNodeInfo => ({

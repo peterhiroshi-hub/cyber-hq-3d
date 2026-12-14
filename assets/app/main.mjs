@@ -133,6 +133,8 @@ let latestSnap = null
 let activeView = 'theater'
 let themeSeq = 0
 let themeLock = null // { seq, mode, until }
+let snapshotPullInFlight = false
+let lastPulledGeneratedAt = 0
 const armedHudRex = new Set()
 
 const canvas = document.getElementById('scene-canvas')
@@ -175,9 +177,13 @@ function setDrawerCollapsed(collapsed) {
   setTimeout(() => scene.handleResize(), 180)
 }
 
-// In narrow Orca sidebars (<= 780px), start with Inspector collapsed so 3D Theater breathes
+// In narrow Orca sidebars (<= 780px), start with Inspector & Live Ops HUD collapsed so 3D Theater breathes
 if (window.innerWidth <= 780) {
   setDrawerCollapsed(true)
+  const hud = document.getElementById('live-ops-hud')
+  if (hud) hud.classList.add('collapsed')
+  const caret = document.getElementById('live-ops-caret')
+  if (caret) caret.textContent = '+'
 }
 
 const drawer = new CommandDrawer(drawerBody, drawerTabs, apiRequest, showToast, () => refreshNow(), {
@@ -234,8 +240,25 @@ function applyThemeVisuals(mode) {
 function applySnapshot(rawSnap) {
   if (!rawSnap) return
   if (rawSnap.refreshRequired === true) {
-    void refreshNow()
+    const genAt = Number(rawSnap.generatedAt || 0)
+    if (snapshotPullInFlight || (genAt > 0 && genAt <= lastPulledGeneratedAt)) return
+    snapshotPullInFlight = true
+    void apiRequest('hq3d.getSnapshot', {})
+      .then((full) => {
+        if (full && full.refreshRequired !== true) {
+          lastPulledGeneratedAt = Math.max(lastPulledGeneratedAt, genAt, Number(full.generatedAt || 0))
+          applySnapshot(full)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        snapshotPullInFlight = false
+      })
     return
+  }
+  const snapGenAt = Number(rawSnap.generatedAt || 0)
+  if (snapGenAt > lastPulledGeneratedAt) {
+    lastPulledGeneratedAt = snapGenAt
   }
   const blueprints =
     Array.isArray(rawSnap.blueprints) && rawSnap.blueprints.length > 0

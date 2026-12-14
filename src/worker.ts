@@ -77,6 +77,7 @@ import {
   parseKeyValueMap,
   parseTimestampMs,
   resolveBin,
+  sanitizeActiveTitle,
   type CliRunner,
   type RawBot,
   type RawBotClient,
@@ -985,7 +986,7 @@ export class CyberHq3dRuntime {
             : null) ||
         activePsInfo?.title ||
         null
-      b.activeSessionTitle = rawSessionTitle ? redactSecrets(rawSessionTitle) : null
+      b.activeSessionTitle = rawSessionTitle ? sanitizeActiveTitle(rawSessionTitle) : null
       b.activeToolName = activeW[0]?.activeToolName || activePsInfo?.toolName || null
       b.lastActivityAt =
         activeW[0]?.lastActivityAt ||
@@ -1022,7 +1023,8 @@ export class CyberHq3dRuntime {
           (typeof workingChat.topic === 'string' && workingChat.topic.trim()) ||
           ''
         if (cand) {
-          b.activeSessionTitle = redactSecrets(cand.slice(0, 140))
+          const cleanTitle = sanitizeActiveTitle(cand)
+          if (cleanTitle) b.activeSessionTitle = cleanTitle
         }
       })
     }
