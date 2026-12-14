@@ -631,10 +631,10 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
 })
 
 describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering, Wiki Auto-Detect & Fail-Closed MCP', () => {
-  it('validates printable Bot names with spaces while rejecting flag injection, shell meta, and traversal', () => {
-    assert.equal(isValidBotName('MacMini Copilot'), true)
-    assert.equal(isValidBotName('Limfx Peter Leader'), true)
-    assert.equal(isValidBotName('VideoStudio Leader'), true)
+  it('validates printable Bot names with spaces while rejecting flag injection, shell meta, control chars, and traversal', () => {
+    assert.equal(isValidBotName('HQ Copilot'), true)
+    assert.equal(isValidBotName('Alpha Leader'), true)
+    assert.equal(isValidBotName('Gamma Product'), true)
     assert.equal(isValidBotName('a'), true)
 
     assert.equal(isValidBotName(''), false)
@@ -644,13 +644,15 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     assert.equal(isValidBotName('bot$(id)'), false)
     assert.equal(isValidBotName('foo..bar'), false)
     assert.equal(isValidBotName('line\nbreak'), false)
+    assert.equal(isValidBotName('HQ Copilot\n'), false)
+    assert.equal(isValidBotName('\tHQ Copilot'), false)
   })
 
   it('classifies inferBotRole from name first and preserves Gundam x EVA diversity across group-*-team Squads', () => {
-    assert.equal(inferBotRole('Limfx Peter Leader', 'follows peter-delivery workflow'), 'leader')
-    assert.equal(inferBotRole('Breaker QA', 'supports delivery'), 'qa')
-    assert.equal(inferBotRole('MacMini Copilot', 'general assistant'), 'copilot')
-    assert.equal(inferBotRole('novmuser', 'Handles delivery and builds'), 'delivery')
+    assert.equal(inferBotRole('Alpha Leader', 'follows standard-delivery-workflow'), 'leader')
+    assert.equal(inferBotRole('Beta QA', 'supports delivery'), 'qa')
+    assert.equal(inferBotRole('HQ Copilot', 'general assistant'), 'copilot')
+    assert.equal(inferBotRole('Runner Unit', 'Handles delivery and builds'), 'delivery')
 
     assert.equal(defaultBlueprintForRole('copilot', 'hybrid'), 'gundam-command')
     assert.equal(defaultBlueprintForRole('leader', 'hybrid'), 'eva-unit-01')
@@ -688,22 +690,22 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     }
 
     const bots: BotNodeInfo[] = [
-      makeBot('b1', 'MacMini Copilot'),
-      makeBot('b2', 'MacPro copilot'),
-      makeBot('b3', 'Limfx Peter Leader', 'follows peter-delivery'),
-      makeBot('b4', 'Limfx Dev'),
-      makeBot('b5', 'novmuser', 'delivery bot'),
-      makeBot('b6', 'VideoStudio Leader', 'follows peter-delivery'),
-      makeBot('b7', 'Breaker QA'),
-      makeBot('b8', 'Alpha Dev'),
-      makeBot('b9', 'Alpha Release')
+      makeBot('b1', 'HQ Copilot'),
+      makeBot('b2', 'Ops copilot'),
+      makeBot('b3', 'Alpha Leader', 'follows standard-delivery-workflow'),
+      makeBot('b4', 'Alpha Delivery'),
+      makeBot('b5', 'Beta Delivery', 'delivery bot'),
+      makeBot('b6', 'Gamma Product', 'follows standard-delivery-workflow'),
+      makeBot('b7', 'Delta QA'),
+      makeBot('b8', 'Epsilon Dev'),
+      makeBot('b9', 'Epsilon Release')
     ]
 
     const groups = [
-      { dirName: 'group-limfx-team', botId: 'g-limfx', name: 'group-limfx-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
-      { dirName: 'group-novm-team', botId: 'g-novm', name: 'group-novm-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
-      { dirName: 'group-videostudio-team', botId: 'g-vs', name: 'group-videostudio-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
-      { dirName: 'group-breaker-team', botId: 'g-brk', name: 'group-breaker-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-alpha-team', botId: 'g-alpha', name: 'group-alpha-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-beta-xp-team', botId: 'g-beta', name: 'group-beta-xp-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-gamma-team', botId: 'g-gamma', name: 'group-gamma-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
+      { dirName: 'group-delta-team', botId: 'g-delta', name: 'group-delta-team', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 },
       { dirName: 'group-test-empty', botId: 'g-empty', name: 'group-test-empty', agent: 'codex', purpose: '', isGroup: true, members: [], memoryLines: 0, hasSoul: false, skillCount: 0 }
     ]
 
@@ -713,11 +715,11 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     // Empty group-test-empty must be skipped
     assert.equal(squads.some((s) => s.groupDir === 'group-test-empty'), false)
     assert.equal(squads.find((s) => s.id === 'squad-command')?.color, 'cyan')
-    assert.equal(squads.find((s) => s.groupDir === 'group-limfx-team')?.name, 'Limfx Squad')
-    assert.equal(squads.find((s) => s.groupDir === 'group-novm-team')?.name, 'Novmuser Squad')
-    assert.equal(squads.find((s) => s.groupDir === 'group-videostudio-team')?.name, 'VideoStudio Squad')
-    assert.equal(squads.find((s) => s.groupDir === 'group-breaker-team')?.name, 'Breaker Squad')
-    assert.equal(squads.find((s) => s.id === 'sq-alpha')?.botIds.length, 2)
+    assert.equal(squads.find((s) => s.groupDir === 'group-alpha-team')?.name, 'Alpha Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-beta-xp-team')?.name, 'Beta Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-gamma-team')?.name, 'Gamma Squad')
+    assert.equal(squads.find((s) => s.groupDir === 'group-delta-team')?.name, 'Delta Squad')
+    assert.equal(squads.find((s) => s.id === 'sq-epsilon')?.botIds.length, 2)
 
     // Distinct colors across Squads
     const colors = squads.map((s) => s.color)
@@ -732,10 +734,10 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     assert.equal(applied.find((b) => b.id === 'b9')?.blueprintId, 'orbital-support')
 
     // Explicit manageSquad('setBlueprint') sets overrideBlueprint: true and overrides squad chassis
-    const limfxSq = squads.find((s) => s.groupDir === 'group-limfx-team')!
-    const mut = svc.applySquadMutation(squads, { action: 'setBlueprint', squadId: limfxSq.id, blueprintId: 'eva-unit-00' }, 'hybrid')
+    const alphaSq = squads.find((s) => s.groupDir === 'group-alpha-team')!
+    const mut = svc.applySquadMutation(squads, { action: 'setBlueprint', squadId: alphaSq.id, blueprintId: 'eva-unit-00' }, 'hybrid')
     assert.equal(mut.ok, true)
-    assert.equal(mut.squads.find((s) => s.id === limfxSq.id)?.overrideBlueprint, true)
+    assert.equal(mut.squads.find((s) => s.id === alphaSq.id)?.overrideBlueprint, true)
     const overridden = svc.applySquadsToBots(bots, mut.squads)
     assert.equal(overridden.find((b) => b.id === 'b3')?.blueprintId, 'eva-unit-00')
     assert.equal(overridden.find((b) => b.id === 'b4')?.blueprintId, 'eva-unit-00')
@@ -782,13 +784,13 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     assert.equal(recorded.length, 0)
 
     // actMcp, openBotChat, and manageItem accept space-separated Bot names via execFile argv
-    const okMcp = await svc.actMcp({ action: 'connect', name: 'notion', botName: 'MacMini Copilot' })
+    const okMcp = await svc.actMcp({ action: 'connect', name: 'notion', botName: 'HQ Copilot' })
     assert.equal(okMcp.ok, true)
-    assert.deepEqual(recorded[0], ['bot', 'tools', 'connect', '--bot', 'MacMini Copilot', '--', 'notion'])
+    assert.deepEqual(recorded[0], ['bot', 'tools', 'connect', '--bot', 'HQ Copilot', '--', 'notion'])
 
-    const okChat = await svc.openBotChat('Limfx Peter Leader')
+    const okChat = await svc.openBotChat('Alpha Leader')
     assert.equal(okChat.opened, true)
-    assert.deepEqual(recorded[1], ['bot', 'chats', 'open', '--bot', 'Limfx Peter Leader', '--focus'])
+    assert.deepEqual(recorded[1], ['bot', 'chats', 'open', '--bot', 'Alpha Leader', '--focus'])
 
     await fs.rm(tmpBots, { recursive: true, force: true })
   })

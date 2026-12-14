@@ -333,12 +333,23 @@ async function refreshNow() {
   }
 }
 
+function switchThemeDoctrine(next) {
+  if (!next) return
+  if (latestSnap) latestSnap.themeMode = next
+  document.body.className = `theme-${next}`
+  for (const b of document.querySelectorAll('#theme-buttons [data-theme]')) {
+    b.classList.toggle('active', b.dataset.theme === next)
+  }
+  scene.applyDoctrine(next)
+  runUiAction(async () => {
+    await apiRequest('hq3d.setThemeMode', { themeMode: next })
+    refreshNow()
+  })
+}
+
 // Wire HUD controls
 for (const btn of document.querySelectorAll('#theme-buttons [data-theme]')) {
-  btn.addEventListener('click', () => runUiAction(async () => {
-    await apiRequest('hq3d.setThemeMode', { themeMode: btn.dataset.theme })
-    refreshNow()
-  }))
+  btn.addEventListener('click', () => switchThemeDoctrine(btn.dataset.theme))
 }
 
 for (const btn of document.querySelectorAll('#cam-buttons [data-cam]')) {
@@ -478,10 +489,7 @@ window.addEventListener('keydown', (e) => {
     const order = ['hybrid', 'gundam', 'eva']
     const cur = latestSnap?.themeMode || 'hybrid'
     const next = order[(order.indexOf(cur) + 1) % order.length]
-    runUiAction(async () => {
-      await apiRequest('hq3d.setThemeMode', { themeMode: next })
-      refreshNow()
-    })
+    switchThemeDoctrine(next)
   } else if (e.key === 'Escape') {
     intentModal.classList.remove('open')
     rexModal.classList.remove('open')

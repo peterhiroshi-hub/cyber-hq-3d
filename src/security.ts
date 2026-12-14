@@ -55,9 +55,9 @@ export function isValidEntityId(value: unknown): value is string {
 
 export function isValidBotName(value: unknown): value is string {
   if (typeof value !== 'string') return false
+  if (CONTROL_CHAR_RE.test(value)) return false
   const s = value.trim()
   if (s.length < 1 || s.length > 96) return false
-  if (CONTROL_CHAR_RE.test(s)) return false
   if (SHELL_META_RE.test(s)) return false
   if (s.startsWith('-')) return false
   if (s.includes('..')) return false

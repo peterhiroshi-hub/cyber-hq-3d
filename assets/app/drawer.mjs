@@ -111,12 +111,9 @@ export class CommandDrawer {
     this.bodyEl.addEventListener('input', (e) => {
       const el = e.target
       if (!el) return
-      const key =
-        el.id ||
-        el.dataset?.dirtyKey ||
-        el.name ||
-        el.getAttribute?.('data-squad-rename') ||
-        el.className
+      if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return
+      if (el.tagName === 'INPUT' && el.type === 'color') return
+      const key = el.id || el.dataset?.dirtyKey
       if (key) this.dirtyFields.add(key)
     })
   }
@@ -695,7 +692,7 @@ export class CommandDrawer {
           </div>
           ${this.renamingSquadId === sq.id ? `
             <div class="row">
-              <input class="input" id="inline-rename-sq" value="${esc(sq.name)}" style="flex:1" />
+              <input class="input" id="inline-rename-sq" data-dirty-key="sq-rename-${esc(sq.id)}" value="${esc(sq.name)}" style="flex:1" />
               <button class="btn ok" data-sq-rename-save="${esc(sq.id)}">SAVE</button>
               <button class="btn" id="btn-sq-rename-cancel">CANCEL</button>
             </div>
@@ -716,7 +713,7 @@ export class CommandDrawer {
             </select>
           </div>
           <div class="row">
-            <input class="input" data-sq-bcast-txt="${esc(sq.id)}" placeholder="Squad broadcast mission..." style="flex:1" />
+            <input class="input" data-sq-bcast-txt="${esc(sq.id)}" data-dirty-key="sq-broadcast-${esc(sq.id)}" placeholder="Squad broadcast mission..." style="flex:1" />
             <button class="btn ok" data-sq-bcast="${esc(sq.id)}">BROADCAST</button>
           </div>
           <div>
@@ -747,6 +744,7 @@ export class CommandDrawer {
       const purpose = this.bodyEl.querySelector('#propose-bot-purpose').value
       const res = await this.apiRequest('hq3d.proposeBot', { name, agent, purpose })
       this.dirtyFields.delete('propose-bot-name')
+      this.dirtyFields.delete('propose-bot-agent')
       this.dirtyFields.delete('propose-bot-purpose')
       this.toast(res?.detail || 'Bot proposed')
     }))
@@ -780,6 +778,7 @@ export class CommandDrawer {
     for (const el of this.bodyEl.querySelectorAll('[data-sq-bp]')) {
       el.addEventListener('change', () => this.safeRun(async () => {
         await this.apiRequest('hq3d.manageSquad', { action: 'setBlueprint', squadId: el.dataset.sqBp, blueprintId: el.value })
+        el.blur()
         this.onRefresh()
       }))
     }
@@ -787,6 +786,7 @@ export class CommandDrawer {
       el.addEventListener('change', () => this.safeRun(async () => {
         if (!el.value) return
         await this.apiRequest('hq3d.manageSquad', { action: 'assignBot', squadId: el.dataset.sqAddbot, botId: el.value })
+        el.blur()
         this.onRefresh()
       }))
     }
@@ -803,12 +803,15 @@ export class CommandDrawer {
       })
     }
     this.bodyEl.querySelector('#btn-sq-rename-cancel')?.addEventListener('click', () => {
+      const prevSquadId = this.renamingSquadId
       this.renamingSquadId = ''
       this.dirtyFields.delete('inline-rename-sq')
+      if (prevSquadId) this.dirtyFields.delete(`sq-rename-${prevSquadId}`)
       this.render()
     })
     for (const el of this.bodyEl.querySelectorAll('[data-sq-rename-save]')) {
       el.addEventListener('click', () => this.safeRun(async () => {
+        const sid = el.dataset.sqRenameSave
         const nextName = this.bodyEl.querySelector('#inline-rename-sq')?.value || ''
         if (!nextName.trim()) {
           this.toast('Squad name required')
@@ -816,11 +819,12 @@ export class CommandDrawer {
         }
         const res = await this.apiRequest('hq3d.manageSquad', {
           action: 'rename',
-          squadId: el.dataset.sqRenameSave,
+          squadId: sid,
           name: nextName.trim()
         })
         this.renamingSquadId = ''
         this.dirtyFields.delete('inline-rename-sq')
+        if (sid) this.dirtyFields.delete(`sq-rename-${sid}`)
         this.toast(res?.detail || 'Squad renamed')
         this.onRefresh()
       }))
@@ -842,7 +846,7 @@ export class CommandDrawer {
           subject: 'Squadron Mission Broadcast',
           body
         })
-        if (res?.ok) this.dirtyFields.clear()
+        if (res?.ok) this.dirtyFields.delete(`sq-broadcast-${sid}`)
         this.toast(res?.ok ? 'Squadron broadcast sent' : 'Broadcast failed')
       }))
     }
@@ -979,12 +983,12 @@ export class CommandDrawer {
             </div>
             <div class="meter ${m.overBudget ? 'over' : ''}"><span style="width:${pct}%"></span></div>
             <div class="row">
-              <input class="input" data-mem-add-txt="${esc(m.botDir)}" placeholder="Append dated fact..." style="flex:1" />
+              <input class="input" data-mem-add-txt="${esc(m.botDir)}" data-dirty-key="mem-add-${esc(m.botDir)}" placeholder="Append dated fact..." style="flex:1" />
               <button class="btn ok" data-mem-add="${esc(m.botDir)}">APPEND</button>
             </div>
             <pre class="pre-box">${esc(m.memoryMd || '(empty MEMORY.md)')}</pre>
             <div class="row">
-              <input class="input" data-mem-forget-txt="${esc(m.botDir)}" placeholder="Exact fact text to forget..." style="flex:1" />
+              <input class="input" data-mem-forget-txt="${esc(m.botDir)}" data-dirty-key="mem-forget-${esc(m.botDir)}" placeholder="Exact fact text to forget..." style="flex:1" />
               <button class="btn warn" data-mem-forget="${esc(m.botDir)}">FORGET</button>
             </div>
             ${(m.dailyNotes || []).length > 0 ? `
@@ -1016,7 +1020,7 @@ export class CommandDrawer {
         const dir = el.dataset.memAdd
         const fact = this.bodyEl.querySelector(`[data-mem-add-txt="${dir}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.memoryAction', { action: 'append', botDir: dir, fact })
-        this.dirtyFields.clear()
+        this.dirtyFields.delete(`mem-add-${dir}`)
         this.toast(res?.detail || 'Memory updated')
         this.loadTabData('memory')
       }))
@@ -1026,7 +1030,7 @@ export class CommandDrawer {
         const dir = el.dataset.memForget
         const fact = this.bodyEl.querySelector(`[data-mem-forget-txt="${dir}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.memoryAction', { action: 'forget', botDir: dir, fact })
-        this.dirtyFields.clear()
+        this.dirtyFields.delete(`mem-forget-${dir}`)
         this.toast(res?.detail || 'Fact forgotten')
         this.loadTabData('memory')
       }))
