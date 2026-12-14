@@ -19,8 +19,26 @@
   "screenshots": [
     {
       "path": "assets/cover.webp",
-      "alt": "Cyber HQ 3D command overview with MAGI Core, inner Bot Mecha hangar ring, outer Compute Host Carriers, and high-orbit Knowledge Stations",
-      "caption": "Cyber HQ 3D · Mecha Command OS — Hybrid Gundam x EVA 3D Command Theater",
+      "alt": "Cyber HQ 3D command overview with MAGI Core, inner Bot Mecha hangar ring, outer Compute Host Carriers, active Plasma Conduits, and high-orbit Knowledge Stations",
+      "caption": "Hybrid NERV x UC Doctrine — Multi-Squad Gundam x EVA 3D Command Theater",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-gundam.webp",
+      "alt": "Gundam UC doctrine close-up inside the Mecha Hangar showing V-fin Command and Assault mobile suits, emerald Psycho-Frame glow, and orbital telemetry",
+      "caption": "Gundam UC Doctrine — Mecha Hangar Close-Up & Psycho-Frame Telemetry",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-eva.webp",
+      "alt": "EVA NERV doctrine amber and crimson Central Dogma GeoFront alongside the Bots and Teams Squad Manager drawer",
+      "caption": "EVA NERV Doctrine — Central Dogma Alert Grid & Bots/Teams Squad Manager",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-forge.webp",
+      "alt": "Interactive Sculta-Pipe 3D Mecha Forge compiling parametric watertight CAD blueprints via sculta-3d WASM with real-time Three.js preview",
+      "caption": "Sculta-Pipe 3D Mecha Forge — Sub-10ms Pure-Rust WASM CAD & Live GLB/STL/STEP Export",
       "theme": "dark"
     }
   ],
