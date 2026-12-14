@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -45,9 +46,10 @@ import {
   redactEnvMap,
   redactSecrets,
   resolvePathInJail,
+  resolveWritePathInJail,
   sanitizeSingleLineInput
 } from './security.ts'
-import { execFileAsync, resolveBin } from './telemetry.ts'
+import { execFileAsync, resolveBin, unwrapOrcaCliEnvelope } from './telemetry.ts'
 
 export const SQUAD_COLOR_HEX: Record<SquadNamedColor, string> = {
   cyan: '#00f0ff',
@@ -74,6 +76,13 @@ export const ALLOWED_HOST_PROBES: Record<
   'gpu-vram': { label: 'probe-gpu', cmd: ['nvidia-smi'] },
   'disk-df': { label: 'probe-disk', cmd: ['df', '-h'] },
   'git-status': { label: 'probe-git', cmd: ['git', 'status', '-sb'] }
+}
+
+export function isValidSquadColor(color: unknown): color is SquadColor {
+  if (typeof color !== 'string') return false
+  const c = color.trim()
+  if (/^#[0-9a-fA-F]{6}$/.test(c)) return true
+  return Object.prototype.hasOwnProperty.call(SQUAD_COLOR_HEX, c.toLowerCase())
 }
 
 export function resolveSquadHex(color?: SquadColor | string | null): string {
@@ -162,7 +171,11 @@ export class OrcaKernelService {
     this.botsDir = cfg.botsDir || path.join(home, '.orca', 'bots')
     this.globalSkillsDirs = cfg.globalSkillsDirs || [
       path.join(home, '.agents', 'skills'),
-      path.join(home, '.gemini', 'config', 'skills')
+      path.join(home, '.gemini', 'config', 'skills'),
+      path.join(home, '.orca', 'skills'),
+      path.join(home, '.config', 'orca', 'skills'),
+      path.join(home, '.codex', 'skills'),
+      path.join(home, '.claude', 'skills')
     ]
     this.mcpConfigPaths = cfg.mcpConfigPaths || [
       path.join(home, '.claude.json'),
@@ -201,7 +214,7 @@ export class OrcaKernelService {
     try {
       const { stdout } = await this.execFn(bin, args, timeoutMs)
       const trimmed = stdout.trim()
-      return trimmed ? (JSON.parse(trimmed) as unknown) : null
+      return trimmed ? unwrapOrcaCliEnvelope(JSON.parse(trimmed) as unknown) : null
     } catch {
       return null
     }
@@ -212,11 +225,37 @@ export class OrcaKernelService {
     if (!bin) return { ok: false, stdout: '', stderr: 'orca CLI not found' }
     try {
       const { stdout, stderr } = await this.execFn(bin, args, timeoutMs)
-      return { ok: true, stdout, stderr }
+      return { ok: true, stdout, stderr: redactSecrets(stderr) }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      return { ok: false, stdout: '', stderr: msg }
+      return { ok: false, stdout: '', stderr: redactSecrets(msg) }
     }
+  }
+
+  async resolveWikiHubId(configuredHubId?: string): Promise<string> {
+    const direct = String(configuredHubId || '').trim()
+    if (direct && isValidEntityId(direct)) return direct
+    const envHub = String(process.env.LLM_WIKI_HUB_ID || '').trim()
+    if (envHub && isValidEntityId(envHub)) return envHub
+    try {
+      const entries = await fs.readdir(this.botsDir)
+      for (const dirName of entries) {
+        if (!isValidBotDir(dirName)) continue
+        try {
+          const mp = await resolvePathInJail(this.botsDir, dirName, 'MEMORY.md')
+          const content = await fs.readFile(mp, 'utf8')
+          const match = content.match(/\bhub\b[^\n]*?\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i)
+          if (match && match[1] && isValidEntityId(match[1])) {
+            return match[1]
+          }
+        } catch {
+          // skip unreadable MEMORY.md
+        }
+      }
+    } catch {
+      // botsDir may not exist
+    }
+    return ''
   }
 
   async discoverLocalBotsAndGroups(): Promise<{ bots: LocalBotRecord[]; groups: LocalBotRecord[] }> {
@@ -268,14 +307,15 @@ export class OrcaKernelService {
           // ignore
         }
 
-        const isGroup = dirName.startsWith('group-') || botJson.kind === 'group' || Array.isArray(botJson.members)
+        const isGroup = dirName.startsWith('group-') || botJson.kind === 'group'
         const name = String(botJson.name || botJson.displayName || dirName)
         const botId = String(botJson.id || botJson.botId || dirName)
         const agent = String(botJson.agent || botJson.defaultAgent || 'codex')
         const purpose = String(botJson.purpose || botJson.description || '')
-        const members = Array.isArray(botJson.members)
-          ? botJson.members.map((m) => String(m)).filter(Boolean)
-          : []
+        const members =
+          isGroup && Array.isArray(botJson.members)
+            ? botJson.members.map((m) => String(m)).filter(Boolean)
+            : []
 
         const rec: LocalBotRecord = {
           dirName,
@@ -533,18 +573,18 @@ export class OrcaKernelService {
     const items: BotItemSummary[] = Array.isArray((itemsRaw as { items?: unknown })?.items)
       ? ((itemsRaw as { items: Array<Record<string, unknown>> }).items).map((it) => ({
           number: Number(it.number || 0),
-          title: String(it.title || 'Item'),
+          title: redactSecrets(String(it.title || 'Item')),
           status: String(it.status || 'open'),
-          doneMeans: typeof it.doneMeans === 'string' ? it.doneMeans : null,
+          doneMeans: typeof it.doneMeans === 'string' ? redactSecrets(it.doneMeans) : null,
           updatedAt: typeof it.updatedAt === 'string' ? it.updatedAt : null
         }))
       : []
 
     const connectors: BotConnectorSummary[] = Array.isArray((connRaw as { connectors?: unknown })?.connectors)
       ? ((connRaw as { connectors: Array<Record<string, unknown>> }).connectors).map((c) => ({
-          service: String(c.service || ''),
-          tool: String(c.tool || ''),
-          account: typeof c.account === 'string' ? c.account : null,
+          service: redactSecrets(String(c.service || '')),
+          tool: redactSecrets(String(c.tool || '')),
+          account: typeof c.account === 'string' ? redactSecrets(c.account) : null,
           signedIn: Boolean(c.signedIn)
         }))
       : []
@@ -581,16 +621,29 @@ export class OrcaKernelService {
       return { ok: false, error: 'Rejected: content contains an unredacted secret or token pattern' }
     }
     try {
-      const targetPath = await resolvePathInJail(this.botsDir, botDir, 'SOUL.md')
+      const targetPath = await resolveWritePathInJail(this.botsDir, botDir, 'SOUL.md')
       let backupPath: string | undefined
       try {
         const existing = await fs.readFile(targetPath, 'utf8')
-        backupPath = await resolvePathInJail(this.botsDir, botDir, `SOUL.md.bak`)
-        await fs.writeFile(backupPath, existing, 'utf8')
-      } catch {
+        backupPath = await resolveWritePathInJail(this.botsDir, botDir, 'SOUL.md.bak')
+        const bakTmp = await resolveWritePathInJail(
+          this.botsDir,
+          botDir,
+          `.SOUL.md.bak.tmp.${crypto.randomBytes(6).toString('hex')}`
+        )
+        await fs.writeFile(bakTmp, existing, 'utf8')
+        await fs.rename(bakTmp, backupPath)
+      } catch (bakErr: unknown) {
+        if ((bakErr as { message?: string })?.message?.includes('symlink')) {
+          throw bakErr
+        }
         // No previous SOUL.md to back up
       }
-      const tmpPath = await resolvePathInJail(this.botsDir, botDir, `.SOUL.md.tmp.${Date.now()}`)
+      const tmpPath = await resolveWritePathInJail(
+        this.botsDir,
+        botDir,
+        `.SOUL.md.tmp.${crypto.randomBytes(6).toString('hex')}`
+      )
       await fs.writeFile(tmpPath, content, 'utf8')
       await fs.rename(tmpPath, targetPath)
       return { ok: true, backupPath }
@@ -627,15 +680,13 @@ export class OrcaKernelService {
         `bot:${botName}`,
         '--type',
         kind,
-        '--subject',
-        subject,
-        '--body',
-        body
+        `--subject=${subject}`,
+        `--body=${body}`
       ])
       receipts.push({
         bot: botName,
         ok: res.ok,
-        detail: res.ok ? res.stdout.trim() || 'Sent' : res.stderr || 'Failed'
+        detail: res.ok ? redactSecrets(res.stdout.trim()) || 'Sent' : redactSecrets(res.stderr) || 'Failed'
       })
     }
     return { ok: receipts.some((r) => r.ok), receipts }
@@ -655,86 +706,108 @@ export class OrcaKernelService {
     if (!purpose) {
       return { ok: false, detail: 'Purpose is required' }
     }
-    const args = ['bot', 'create', '--offer', '--name', name, '--purpose', purpose]
-    if (params.agent && isValidEntityId(params.agent)) {
-      args.push('--agent', params.agent.trim())
+    if (params.agent !== undefined && params.agent !== '' && !isValidEntityId(params.agent)) {
+      return { ok: false, detail: 'Invalid agent identifier' }
     }
-    if (params.template && isValidEntityId(params.template)) {
-      args.push('--template', params.template.trim())
+    if (params.template !== undefined && params.template !== '' && !isValidEntityId(params.template)) {
+      return { ok: false, detail: 'Invalid template identifier' }
+    }
+    const args = ['bot', 'create', '--offer', `--name=${name}`, `--purpose=${purpose}`]
+    if (params.agent && params.agent.trim()) {
+      args.push(`--agent=${params.agent.trim()}`)
+    }
+    if (params.template && params.template.trim()) {
+      args.push(`--template=${params.template.trim()}`)
     }
     const res = await this.runOrcaText(args)
     return {
       ok: res.ok,
-      detail: res.ok ? res.stdout.trim() || `Proposed bot ${name}` : res.stderr || 'Failed to propose bot'
+      detail: res.ok ? redactSecrets(res.stdout.trim()) || `Proposed bot ${name}` : redactSecrets(res.stderr) || 'Failed to propose bot'
     }
   }
 
   async openBotChat(botName: string, chatId?: string): Promise<{ opened: boolean; detail: string }> {
     if (!isValidEntityId(botName)) return { opened: false, detail: 'Invalid bot name' }
-    const args = ['bot', 'chats', 'open', '--bot', botName]
-    if (chatId && isValidEntityId(chatId)) args.push('--chat', chatId)
+    if (chatId !== undefined && chatId !== '' && !isValidEntityId(chatId)) {
+      return { opened: false, detail: 'Invalid chatId' }
+    }
+    const args = ['bot', 'chats', 'open', '--bot', botName.trim(), '--focus']
+    if (chatId && chatId.trim()) args.push('--chat', chatId.trim())
     const res = await this.runOrcaText(args)
-    return { opened: res.ok, detail: res.ok ? 'Opened Bot chat in Orca' : res.stderr || 'Failed to open chat' }
+    return { opened: res.ok, detail: res.ok ? 'Opened Bot chat in Orca' : redactSecrets(res.stderr) || 'Failed to open chat' }
   }
 
   async manageItem(input: ManageItemInput): Promise<{ ok: boolean; detail: string }> {
+    if (input.botName !== undefined && input.botName !== '' && !isValidEntityId(input.botName)) {
+      return { ok: false, detail: 'Invalid botName' }
+    }
     const args = ['bot', 'item']
-    const botArgs = input.botName && isValidEntityId(input.botName) ? ['--bot', input.botName.trim()] : []
+    const botName = input.botName?.trim() || ''
     switch (input.action) {
       case 'add': {
         const title = sanitizeSingleLineInput(input.title, 180)
         if (!title) return { ok: false, detail: 'Item title required' }
-        args.push('add', ...botArgs, '--title', title)
-        if (input.description) args.push('--description', sanitizeSingleLineInput(input.description, 1000))
-        if (input.doneMeans) args.push('--done-means', sanitizeSingleLineInput(input.doneMeans, 300))
+        args.push('add', `--title=${title}`)
+        if (botName) args.push('--for', `bot:${botName}`)
+        if (input.description) args.push(`--description=${sanitizeSingleLineInput(input.description, 1000)}`)
+        if (input.doneMeans) args.push(`--done-means=${sanitizeSingleLineInput(input.doneMeans, 300)}`)
         break
       }
       case 'comment': {
         if (!Number.isInteger(input.number) || input.number <= 0) return { ok: false, detail: 'Invalid item number' }
         const comment = sanitizeSingleLineInput(input.comment, 1000)
         if (!comment) return { ok: false, detail: 'Comment required' }
-        args.push('comment', ...botArgs, '--item', String(input.number), '--body', comment)
+        args.push('comment', '--id', String(input.number), `--text=${comment}`)
         break
       }
       case 'set': {
         if (!Number.isInteger(input.number) || input.number <= 0) return { ok: false, detail: 'Invalid item number' }
-        args.push('set', ...botArgs, '--item', String(input.number))
-        if (input.status && isValidEntityId(input.status)) args.push('--status', input.status.trim())
-        if (input.title) args.push('--title', sanitizeSingleLineInput(input.title, 180))
-        if (input.doneMeans) args.push('--done-means', sanitizeSingleLineInput(input.doneMeans, 300))
+        if (input.status !== undefined && input.status !== '' && !isValidEntityId(input.status)) {
+          return { ok: false, detail: 'Invalid status' }
+        }
+        args.push('set', '--id', String(input.number))
+        if (input.status && input.status.trim()) args.push('--status', input.status.trim())
+        if (input.title) args.push(`--title=${sanitizeSingleLineInput(input.title, 180)}`)
+        if (input.doneMeans) args.push(`--done-means=${sanitizeSingleLineInput(input.doneMeans, 300)}`)
         break
       }
       case 'done': {
         if (!Number.isInteger(input.number) || input.number <= 0) return { ok: false, detail: 'Invalid item number' }
-        args.push('done', ...botArgs, '--item', String(input.number))
-        if (input.note) args.push('--note', sanitizeSingleLineInput(input.note, 500))
+        args.push('done', '--id', String(input.number))
+        if (input.note) args.push(`--note=${sanitizeSingleLineInput(input.note, 500)}`)
         break
       }
       default:
         return { ok: false, detail: 'Unknown item action' }
     }
     const res = await this.runOrcaText(args)
-    return { ok: res.ok, detail: res.ok ? res.stdout.trim() || 'Item updated' : res.stderr || 'Item action failed' }
+    return {
+      ok: res.ok,
+      detail: res.ok ? redactSecrets(res.stdout.trim()) || 'Item updated' : redactSecrets(res.stderr) || 'Item action failed'
+    }
   }
 
   async inspectWorker(dispatchId?: string): Promise<{ ok: boolean; raw: unknown; detail: string }> {
     if (!dispatchId || !isValidEntityId(dispatchId)) {
       return { ok: false, raw: null, detail: 'Invalid dispatchId' }
     }
-    const raw = await this.runOrcaJson(['orchestration', 'worker-show', '--dispatch-id', dispatchId, '--json'])
+    const raw = await this.runOrcaJson(['orchestration', 'worker-show', '--dispatch', dispatchId.trim(), '--json'])
     if (!raw) return { ok: false, raw: null, detail: 'Worker inspection unavailable' }
     return { ok: true, raw, detail: 'Inspected worker' }
   }
 
   async stopWorker(dispatchId: string, confirm: boolean): Promise<{ ok: boolean; detail: string }> {
-    if (!confirm) {
+    if (confirm !== true) {
       return { ok: false, detail: 'Explicit confirmation required before stopping worker' }
     }
     if (!isValidEntityId(dispatchId)) {
       return { ok: false, detail: 'Invalid dispatchId' }
     }
-    const res = await this.runOrcaText(['orchestration', 'worker-stop', '--dispatch-id', dispatchId])
-    return { ok: res.ok, detail: res.ok ? res.stdout.trim() || 'Worker stopped' : res.stderr || 'Failed to stop worker' }
+    const res = await this.runOrcaText(['orchestration', 'worker-stop', '--dispatch', dispatchId.trim()])
+    return {
+      ok: res.ok,
+      detail: res.ok ? redactSecrets(res.stdout.trim()) || 'Worker stopped' : redactSecrets(res.stderr) || 'Failed to stop worker'
+    }
   }
 
   applySquadMutation(squads: TeamSquadConfig[], input: ManageSquadInput, themeMode: 'hybrid' | 'gundam' | 'eva'): {
@@ -748,6 +821,9 @@ export class OrcaKernelService {
         const name = sanitizeSingleLineInput(input.name, 48)
         if (!name) return { ok: false, squads, detail: 'Squad name required' }
         const id = `sq-${Date.now().toString(36)}`
+        if (input.color !== undefined && !isValidSquadColor(input.color)) {
+          return { ok: false, squads, detail: 'Invalid Squad color' }
+        }
         const color = input.color || SQUAD_COLOR_ORDER[next.length % SQUAD_COLOR_ORDER.length]
         const blueprintId = input.blueprintId && isValidBlueprintId(input.blueprintId)
           ? input.blueprintId
@@ -776,6 +852,7 @@ export class OrcaKernelService {
       case 'setColor': {
         const sq = next.find((s) => s.id === input.squadId)
         if (!sq) return { ok: false, squads, detail: 'Squad not found' }
+        if (!isValidSquadColor(input.color)) return { ok: false, squads, detail: 'Invalid Squad color' }
         sq.color = input.color
         sq.colorHex = resolveSquadHex(input.color)
         return { ok: true, squads: next, detail: `Updated Squad color to ${sq.colorHex}` }
@@ -822,21 +899,22 @@ export class OrcaKernelService {
       return { ok: false, detail: 'Rex CLI not found on host' }
     }
     const host = input.host && input.host !== 'local' ? input.host : 'local'
-    const sshTarget = host !== 'local' ? sshTargets[host] || '' : ''
+    const sshTarget = host !== 'local' ? sshTargets[host] || sshTargets[host.toLowerCase()] || '' : ''
     const runRex = async (args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
-      if (!rexBin) return { ok: false, stdout: '', stderr: 'Rex CLI not found' }
+      if (!rexBin && !sshTarget) return { ok: false, stdout: '', stderr: 'Rex CLI not found' }
       if (host === 'local') {
+        if (!rexBin) return { ok: false, stdout: '', stderr: 'Rex CLI not found' }
         try {
           const { stdout, stderr } = await this.execFn(rexBin, ['--autostart=false', '--timeout', '3s', ...args], 4000)
-          return { ok: true, stdout, stderr }
+          return { ok: true, stdout, stderr: redactSecrets(stderr) }
         } catch (err: unknown) {
-          return { ok: false, stdout: '', stderr: err instanceof Error ? err.message : String(err) }
+          return { ok: false, stdout: '', stderr: redactSecrets(err instanceof Error ? err.message : String(err)) }
         }
       }
-      if (isValidRexId(host) && !sshTarget) {
+      if (rexBin && isValidRexId(host)) {
         try {
           const { stdout, stderr } = await this.execFn(rexBin, ['--autostart=false', '--timeout', '3s', '-S', host, ...args], 4000)
-          return { ok: true, stdout, stderr }
+          return { ok: true, stdout, stderr: redactSecrets(stderr) }
         } catch {
           // fallback to SSH if configured
         }
@@ -844,10 +922,14 @@ export class OrcaKernelService {
       if (sshTarget && isValidSshTarget(sshTarget)) {
         const remote = ['rex', '--autostart=false', '--timeout', '3s', ...args].map(posixSingleQuote).join(' ')
         try {
-          const { stdout, stderr } = await this.execFn('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', sshTarget, remote], 5000)
-          return { ok: true, stdout, stderr }
+          const { stdout, stderr } = await this.execFn(
+            'ssh',
+            ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', '--', sshTarget, remote],
+            5000
+          )
+          return { ok: true, stdout, stderr: redactSecrets(stderr) }
         } catch (err: unknown) {
-          return { ok: false, stdout: '', stderr: err instanceof Error ? err.message : String(err) }
+          return { ok: false, stdout: '', stderr: redactSecrets(err instanceof Error ? err.message : String(err)) }
         }
       }
       return { ok: false, stdout: '', stderr: `No Rex transport for host ${host}` }
@@ -856,24 +938,67 @@ export class OrcaKernelService {
     switch (input.action) {
       case 'launchTerm': {
         const args = ['session', 'new', '--json']
-        if (input.sessionLabel) args.push('--label', sanitizeSingleLineInput(input.sessionLabel, 48))
-        if (input.cwd && isSafeWorkingDir(input.cwd)) args.push('--cwd', input.cwd.trim())
+        if (input.cwd !== undefined && input.cwd !== '') {
+          if (!isSafeWorkingDir(input.cwd)) {
+            return { ok: false, detail: 'Invalid working directory' }
+          }
+          args.push('--cwd', input.cwd.trim())
+        }
+        if (input.sessionLabel !== undefined && input.sessionLabel !== '') {
+          const cleanLabel = sanitizeSingleLineInput(input.sessionLabel, 48)
+          if (!cleanLabel || cleanLabel.startsWith('-') || !isValidRexId(cleanLabel)) {
+            return { ok: false, detail: 'Invalid sessionLabel' }
+          }
+          args.push(cleanLabel)
+        }
         const res = await runRex(args)
         return { ok: res.ok, detail: res.ok ? 'Launched Rex terminal session' : res.stderr, data: res.stdout }
       }
       case 'openSession': {
-        if (input.blockId && !isValidRexId(input.blockId)) return { ok: false, detail: 'Invalid blockId' }
-        if (input.sessionId && !isValidRexId(input.sessionId)) return { ok: false, detail: 'Invalid sessionId' }
-        const args = ['attach']
-        if (input.sessionId) args.push(input.sessionId)
-        const res = await runRex(args)
-        return { ok: res.ok, detail: res.ok ? 'Attached Rex session' : res.stderr }
+        if (input.blockId !== undefined && input.blockId !== '' && !isValidRexId(input.blockId)) {
+          return { ok: false, detail: 'Invalid blockId' }
+        }
+        if (input.sessionId !== undefined && input.sessionId !== '' && !isValidRexId(input.sessionId)) {
+          return { ok: false, detail: 'Invalid sessionId' }
+        }
+        if (!input.sessionId && !input.blockId) {
+          return { ok: false, detail: 'sessionId or blockId required' }
+        }
+        const clientsRes = await runRex(['client', 'ls', '--json'])
+        if (clientsRes.ok) {
+          try {
+            const parsed = JSON.parse(clientsRes.stdout.trim()) as {
+              clients?: Array<{ client_id?: string; info?: { kind?: string }; connection_state?: string }>
+            }
+            const gui = (parsed.clients || []).find(
+              (c) => c?.info?.kind === 'app' && c.connection_state !== 'lost' && isValidRexId(c.client_id)
+            )
+            if (gui?.client_id && input.sessionId) {
+              const selRes = await runRex(['-C', gui.client_id.trim(), 'do', 'session.select', `session_id=${input.sessionId.trim()}`])
+              if (selRes.ok) {
+                if (os.platform() === 'darwin') {
+                  await this.execFn('open', ['-b', 'com.superlogical.rex'], 2500).catch(() => null)
+                }
+                return { ok: true, detail: `Selected Rex session ${input.sessionId.trim()}` }
+              }
+            }
+          } catch {
+            // fallback to focus
+          }
+        }
+        if (input.blockId) {
+          const res = await runRex(['block', 'focus', input.blockId.trim()])
+          return { ok: res.ok, detail: res.ok ? `Focused Rex block ${input.blockId.trim()}` : res.stderr }
+        }
+        return { ok: false, detail: 'No active Rex GUI client to attach session' }
       }
       case 'commanderIntent': {
         if (input.targetType === 'bot' || (input.targetType === 'auto' && input.botName)) {
           const botName = input.botName || ''
           const intent = sanitizeSingleLineInput(input.intent, 500)
-          if (!botName || !intent) return { ok: false, detail: 'Bot name and intent required' }
+          if (!botName || !isValidEntityId(botName) || !intent) {
+            return { ok: false, detail: 'Valid bot name and intent required' }
+          }
           const sent = await this.sendBotMessage({
             botNames: [botName],
             type: 'handoff',
@@ -885,14 +1010,25 @@ export class OrcaKernelService {
         const preset = input.probePreset || 'health-probe'
         const spec = ALLOWED_HOST_PROBES[preset]
         if (!spec) return { ok: false, detail: 'Invalid probe preset' }
-        const res = await runRex(['run', '--label', spec.label, '--', ...spec.cmd])
+        const res = await runRex(['run', `--window=${spec.label}`, '--', ...spec.cmd])
         return { ok: res.ok, detail: res.ok ? redactSecrets(res.stdout).slice(0, 600) : res.stderr }
       }
       case 'sendDecision': {
         if (!isValidRexId(input.blockId)) return { ok: false, detail: 'Invalid Rex blockId' }
-        const text =
-          input.decision === 'approve' ? 'y\n' : input.decision === 'deny' ? 'n\n' : `${sanitizeSingleLineInput(input.text, 200)}\n`
-        const res = await runRex(['send', input.blockId, text])
+        let text: string
+        if (input.decision === 'approve') {
+          text = 'y\n'
+        } else if (input.decision === 'deny') {
+          text = 'n\n'
+        } else if (input.decision === 'custom') {
+          const clean = sanitizeSingleLineInput(input.text, 200)
+          if (!clean) return { ok: false, detail: 'Custom decision text required' }
+          if (containsUnredactedSecret(clean)) return { ok: false, detail: 'Rejected: decision contains secret' }
+          text = `${clean}\n`
+        } else {
+          return { ok: false, detail: 'Invalid decision' }
+        }
+        const res = await runRex(['send', '-b', input.blockId.trim(), '--', text])
         return { ok: res.ok, detail: res.ok ? `Sent ${input.decision} to ${input.blockId}` : res.stderr }
       }
     }
@@ -900,40 +1036,52 @@ export class OrcaKernelService {
 
   // ---- Knowledge Orbit: LLM Wiki ----
   async queryWiki(input: WikiQueryInput, defaultHubId: string): Promise<unknown> {
+    const resolvedDefault = await this.resolveWikiHubId(defaultHubId)
     const wikiBin = await this.getWikiBin()
     if (!wikiBin) {
-      return { available: false, hubId: defaultHubId, nodes: [], reason: 'llm-wiki CLI not installed' }
+      return { available: false, hubId: resolvedDefault, nodes: [], reason: 'llm-wiki CLI not installed' }
     }
     try {
       if (input.action === 'tree') {
-        const hubId = isValidEntityId(input.hubId) ? input.hubId : defaultHubId
-        const { stdout } = await this.execFn(wikiBin, ['tree', hubId, '--json'], 6000)
+        const rawHub = input.hubId !== undefined && input.hubId !== '' ? input.hubId.trim() : resolvedDefault
+        if (!rawHub) {
+          return {
+            available: false,
+            hubId: '',
+            nodes: [],
+            reason: 'Configure llmWikiHubId in plugin settings or enter a Hub UUID'
+          } satisfies WikiHubSnapshot
+        }
+        if (!isValidEntityId(rawHub)) {
+          return { available: false, hubId: '', nodes: [], reason: 'Invalid Hub UUID' } satisfies WikiHubSnapshot
+        }
+        const { stdout } = await this.execFn(wikiBin, ['tree', '--json', '--', rawHub], 6000)
         const parsed = JSON.parse(stdout) as { children?: WikiTreeNode[]; nodes?: WikiTreeNode[] }
         const nodes = parsed.nodes || parsed.children || (Array.isArray(parsed) ? (parsed as WikiTreeNode[]) : [])
-        return { available: true, hubId, nodes } satisfies WikiHubSnapshot
+        return { available: true, hubId: rawHub, nodes } satisfies WikiHubSnapshot
       }
       if (input.action === 'read') {
         if (!isValidEntityId(input.pageId)) {
           return { available: false, pageId: '', title: '', markdown: '', reason: 'Invalid pageId' } satisfies WikiPageContent
         }
-        const { stdout } = await this.execFn(wikiBin, ['read', input.pageId], 6000)
+        const { stdout } = await this.execFn(wikiBin, ['read', '--', input.pageId.trim()], 6000)
         const lines = stdout.split(/\r?\n/)
         const titleLine = lines.find((l) => l.startsWith('# '))
         return {
           available: true,
           pageId: input.pageId,
-          title: titleLine ? titleLine.slice(2).trim() : input.pageId,
+          title: redactSecrets(titleLine ? titleLine.slice(2).trim() : input.pageId),
           markdown: redactSecrets(stdout)
         } satisfies WikiPageContent
       }
       if (input.action === 'search') {
         const q = sanitizeSingleLineInput(input.query, 120)
         if (!q) return { available: true, results: [] }
-        const { stdout } = await this.execFn(wikiBin, ['search', q, '--json'], 6000)
+        const { stdout } = await this.execFn(wikiBin, ['search', '--json', '--', q], 6000)
         const parsed = JSON.parse(stdout) as { results?: Array<{ id: string; title: string; snippet?: string }> }
         const results = (Array.isArray(parsed) ? parsed : parsed.results || []).map((r) => ({
           id: String(r.id || ''),
-          title: String(r.title || ''),
+          title: redactSecrets(String(r.title || '')),
           snippet: r.snippet ? redactSecrets(String(r.snippet)) : undefined
         }))
         return { available: true, results }
@@ -941,12 +1089,12 @@ export class OrcaKernelService {
     } catch (err: unknown) {
       return {
         available: false,
-        hubId: defaultHubId,
+        hubId: resolvedDefault,
         nodes: [],
         reason: redactSecrets(err instanceof Error ? err.message : String(err))
       }
     }
-    return { available: false, hubId: defaultHubId, nodes: [], reason: 'Unsupported query' }
+    return { available: false, hubId: resolvedDefault, nodes: [], reason: 'Unsupported query' }
   }
 
   async actWiki(input: WikiActionInput): Promise<{ ok: boolean; output: string; error?: string }> {
@@ -955,26 +1103,36 @@ export class OrcaKernelService {
     if (!isValidEntityId(input.spaceId)) return { ok: false, output: '', error: 'Invalid spaceId' }
     try {
       if (input.action === 'lint') {
-        const { stdout } = await this.execFn(wikiBin, ['lint', input.spaceId], 8000)
+        const { stdout } = await this.execFn(wikiBin, ['lint', '--json', '--', input.spaceId.trim()], 8000)
         return { ok: true, output: redactSecrets(stdout) }
       }
       if (input.action === 'log') {
         const entry = sanitizeSingleLineInput(input.entry, 400)
         if (!entry) return { ok: false, output: '', error: 'Log entry required' }
         if (containsUnredactedSecret(entry)) return { ok: false, output: '', error: 'Secret rejected' }
-        const { stdout } = await this.execFn(wikiBin, ['log', input.spaceId, entry], 6000)
-        return { ok: true, output: stdout.trim() || 'Log appended' }
+        const { stdout } = await this.execFn(
+          wikiBin,
+          ['log', '--op', 'ingest', `--title=${entry}`, '--', input.spaceId.trim()],
+          6000
+        )
+        return { ok: true, output: redactSecrets(stdout.trim()) || 'Log appended' }
       }
       if (input.action === 'upsert') {
         const title = sanitizeSingleLineInput(input.title, 160)
         if (!title || !input.markdown.trim()) return { ok: false, output: '', error: 'Title and markdown required' }
         if (containsUnredactedSecret(input.markdown)) return { ok: false, output: '', error: 'Secret rejected' }
-        const { stdout } = await this.execFn(
-          wikiBin,
-          ['upsert', input.spaceId, '--title', title, '--content', input.markdown],
-          8000
-        )
-        return { ok: true, output: stdout.trim() || 'Wiki page upserted' }
+        const tmpFile = path.join(os.tmpdir(), `hq3d-wiki-${crypto.randomUUID()}.md`)
+        await fs.writeFile(tmpFile, input.markdown, 'utf8')
+        try {
+          const { stdout } = await this.execFn(
+            wikiBin,
+            ['upsert', `--parent=${input.spaceId.trim()}`, `--title=${title}`, `--file=${tmpFile}`],
+            8000
+          )
+          return { ok: true, output: redactSecrets(stdout.trim()) || 'Wiki page upserted' }
+        } finally {
+          await fs.unlink(tmpFile).catch(() => undefined)
+        }
       }
     } catch (err: unknown) {
       return { ok: false, output: '', error: redactSecrets(err instanceof Error ? err.message : String(err)) }
@@ -1062,7 +1220,7 @@ export class OrcaKernelService {
 
     if (input.action === 'append') {
       try {
-        const mp = await resolvePathInJail(this.botsDir, input.botDir, 'MEMORY.md')
+        const mp = await resolveWritePathInJail(this.botsDir, input.botDir, 'MEMORY.md')
         let existing = ''
         try {
           existing = await fs.readFile(mp, 'utf8')
@@ -1072,7 +1230,11 @@ export class OrcaKernelService {
         const dateStr = new Date().toISOString().slice(0, 10)
         const line = fact.startsWith('-') ? fact : `- ${dateStr}: ${fact}`
         const updated = existing ? `${existing.replace(/\s+$/, '')}\n${line}\n` : `# Memory\n\n${line}\n`
-        const tmpPath = await resolvePathInJail(this.botsDir, input.botDir, `.MEMORY.md.tmp.${Date.now()}`)
+        const tmpPath = await resolveWritePathInJail(
+          this.botsDir,
+          input.botDir,
+          `.MEMORY.md.tmp.${crypto.randomBytes(6).toString('hex')}`
+        )
         await fs.writeFile(tmpPath, updated, 'utf8')
         await fs.rename(tmpPath, mp)
         return { ok: true, detail: `Appended dated fact to ${input.botDir}/MEMORY.md` }
@@ -1081,22 +1243,53 @@ export class OrcaKernelService {
       }
     }
 
-    // forget: run `orca bot memory forget --fact` when targeting active bot, and/or path-jailed exact line removal with .bak
+    // forget: exact normalized line removal with atomic .bak, or `orca bot memory forget --fact=... --bot=...`
     try {
-      const mp = await resolvePathInJail(this.botsDir, input.botDir, 'MEMORY.md')
+      const mp = await resolveWritePathInJail(this.botsDir, input.botDir, 'MEMORY.md')
       const existing = await fs.readFile(mp, 'utf8')
       const lines = existing.split(/\r?\n/)
-      const filtered = lines.filter((l) => l.trim() !== fact && !l.includes(fact))
+      const normBullet = (s: string) => s.trim().replace(/^-+\s*/, '').trim()
+      const targetNorm = normBullet(fact)
+      const filtered = lines.filter((l) => {
+        const lt = l.trim()
+        if (!lt) return true
+        if (lt === fact.trim()) return false
+        const stripped = normBullet(lt)
+        if (stripped === targetNorm) return false
+        const withoutDate = stripped.replace(/^\d{4}-\d{2}-\d{2}:\s*/, '').trim()
+        if (withoutDate === targetNorm) return false
+        return true
+      })
       if (filtered.length === lines.length) {
-        const cliRes = await this.runOrcaText(['bot', 'memory', 'forget', '--fact', fact])
+        let botName = input.botDir
+        try {
+          const bjPath = await resolvePathInJail(this.botsDir, input.botDir, 'bot.json')
+          const bj = JSON.parse(await fs.readFile(bjPath, 'utf8')) as { name?: string }
+          if (bj?.name && isValidEntityId(bj.name)) botName = bj.name
+        } catch {
+          // fallback to botDir
+        }
+        const forgetArgs = ['bot', 'memory', 'forget', `--fact=${fact}`]
+        if (isValidEntityId(botName)) forgetArgs.push('--bot', botName)
+        const cliRes = await this.runOrcaText(forgetArgs)
         return {
           ok: cliRes.ok,
           detail: cliRes.ok ? 'Removed fact via orca bot memory forget' : 'Fact not found in MEMORY.md'
         }
       }
-      const bakPath = await resolvePathInJail(this.botsDir, input.botDir, 'MEMORY.md.bak')
-      await fs.writeFile(bakPath, existing, 'utf8')
-      const tmpPath = await resolvePathInJail(this.botsDir, input.botDir, `.MEMORY.md.tmp.${Date.now()}`)
+      const bakPath = await resolveWritePathInJail(this.botsDir, input.botDir, 'MEMORY.md.bak')
+      const bakTmp = await resolveWritePathInJail(
+        this.botsDir,
+        input.botDir,
+        `.MEMORY.md.bak.tmp.${crypto.randomBytes(6).toString('hex')}`
+      )
+      await fs.writeFile(bakTmp, existing, 'utf8')
+      await fs.rename(bakTmp, bakPath)
+      const tmpPath = await resolveWritePathInJail(
+        this.botsDir,
+        input.botDir,
+        `.MEMORY.md.tmp.${crypto.randomBytes(6).toString('hex')}`
+      )
       await fs.writeFile(tmpPath, `${filtered.join('\n').replace(/\s+$/, '')}\n`, 'utf8')
       await fs.rename(tmpPath, mp)
       return { ok: true, detail: `Forgot fact from ${input.botDir}/MEMORY.md (backup saved)` }
@@ -1208,11 +1401,18 @@ export class OrcaKernelService {
       return { ok: false, error: 'Rejected: skill markdown contains unredacted secret' }
     }
     try {
-      await resolvePathInJail(this.botsDir, input.botDir)
-      const skillDir = path.join(this.botsDir, input.botDir, 'skills', input.skillName)
-      await fs.mkdir(skillDir, { recursive: true })
-      const target = await resolvePathInJail(this.botsDir, input.botDir, 'skills', input.skillName, 'SKILL.md')
-      const tmp = await resolvePathInJail(this.botsDir, input.botDir, 'skills', input.skillName, `.SKILL.md.tmp.${Date.now()}`)
+      await resolveWritePathInJail(this.botsDir, input.botDir)
+      await resolveWritePathInJail(this.botsDir, input.botDir, 'skills')
+      const jailedSkillDir = await resolveWritePathInJail(this.botsDir, input.botDir, 'skills', input.skillName)
+      await fs.mkdir(jailedSkillDir, { recursive: true })
+      const target = await resolveWritePathInJail(this.botsDir, input.botDir, 'skills', input.skillName, 'SKILL.md')
+      const tmp = await resolveWritePathInJail(
+        this.botsDir,
+        input.botDir,
+        'skills',
+        input.skillName,
+        `.SKILL.md.tmp.${crypto.randomBytes(6).toString('hex')}`
+      )
       await fs.writeFile(tmp, input.markdown, 'utf8')
       await fs.rename(tmp, target)
       return { ok: true, path: target }
@@ -1301,39 +1501,55 @@ export class OrcaKernelService {
         const target = sanitizeSingleLineInput(input.target, 300)
         if (!target) return { ok: false, detail: 'Target URL or command required' }
         if (containsUnredactedSecret(target)) return { ok: false, detail: 'Rejected: secret in MCP target' }
-        const flag = /^https?:\/\//i.test(target) ? '--url' : '--command'
-        const res = await this.runOrcaText(['bot', 'tools', 'add', ...botArgs, '--name', name, flag, target])
-        return { ok: res.ok, detail: res.ok ? `Added MCP ${name}` : res.stderr || 'Failed to add MCP' }
+        const res = await this.runOrcaText(['bot', 'tools', 'add', ...botArgs, `--name=${name}`, '--', target])
+        return {
+          ok: res.ok,
+          detail: res.ok ? `Added MCP ${name}` : redactSecrets(res.stderr) || 'Failed to add MCP'
+        }
       }
       case 'rm': {
-        const res = await this.runOrcaText(['bot', 'tools', 'rm', ...botArgs, '--name', name])
-        return { ok: res.ok, detail: res.ok ? `Removed MCP ${name}` : res.stderr || 'Failed to remove MCP' }
+        const res = await this.runOrcaText(['bot', 'tools', 'rm', ...botArgs, '--', name])
+        return {
+          ok: res.ok,
+          detail: res.ok ? `Removed MCP ${name}` : redactSecrets(res.stderr) || 'Failed to remove MCP'
+        }
       }
       case 'connect': {
-        const res = await this.runOrcaText(['bot', 'tools', 'connect', ...botArgs, '--name', name])
-        return { ok: res.ok, detail: res.ok ? `Connected MCP ${name}` : res.stderr || 'Failed to connect MCP' }
+        const res = await this.runOrcaText(['bot', 'tools', 'connect', ...botArgs, '--', name])
+        return {
+          ok: res.ok,
+          detail: res.ok ? `Connected MCP ${name}` : redactSecrets(res.stderr) || 'Failed to connect MCP'
+        }
       }
     }
   }
 
   async buildKnowledgeOrbitSummary(hubId: string, wikiAvailableOverride?: boolean): Promise<KnowledgeOrbitSummary> {
-    const [memories, skills, mcpServers] = await Promise.all([
+    const [memories, skills, mcpServers, resolvedHubId] = await Promise.all([
       this.listMemories(),
       this.listSkills(),
-      this.listMcpServers()
+      this.listMcpServers(),
+      this.resolveWikiHubId(hubId)
     ])
     const wikiBin = await this.getWikiBin()
     const totalLines = memories.reduce((acc, m) => acc + m.lineCount, 0)
     const overBudgetBots = memories.filter((m) => m.overBudget).length
     const noteFilesCount = memories.reduce((acc, m) => acc + m.dailyNotes.length, 0)
 
+    const wikiAvailable = wikiAvailableOverride ?? Boolean(wikiBin && resolvedHubId)
+    const wikiReason = !wikiBin
+      ? 'llm-wiki CLI not found'
+      : !resolvedHubId
+        ? 'Configure llmWikiHubId in plugin settings or enter a Hub UUID'
+        : null
+
     return {
       wiki: {
-        available: wikiAvailableOverride ?? Boolean(wikiBin),
-        hubId,
-        spaceCount: wikiBin ? 1 : 0,
+        available: wikiAvailable,
+        hubId: resolvedHubId,
+        spaceCount: wikiAvailable ? 1 : 0,
         pageCount: 0,
-        reason: wikiBin ? null : 'llm-wiki CLI not found'
+        reason: wikiReason
       },
       memory: {
         botCount: memories.length,

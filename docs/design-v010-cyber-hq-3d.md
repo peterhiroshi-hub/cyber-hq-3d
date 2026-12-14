@@ -22,7 +22,7 @@
 ```mermaid
 flowchart LR
   subgraph OrcaDesktop["Orca Host & Sidebar / Browser Wallboard"]
-    UI["src/panel.html\nassets/app/main.mjs\nassets/app/drawer.mjs"]
+    UI["panel.html\nassets/app/main.mjs\nassets/app/drawer.mjs"]
     Scene["assets/app/scene3d.mjs\nThree.js PBR + GLTFLoader\nOrbitControls (Offline Vendor)"]
     UI <--> Scene
   end
@@ -67,11 +67,11 @@ The Three.js scene uses right-handed Y-up world coordinates (`1 unit ≈ 1 meter
 
 | Zone | Coordinates | Elements | Visual & Interactive Behavior |
 | --- | --- | --- | --- |
-| **Center GeoFront Core** | `(0, 0, 0)`, `R = 0..6` | `nerv-magi-core` + `ramiel-octahedron` + Psycho-Frame Ring + Hex GeoFront Shader Floor + AT-Field Barrier | MAGI Triad monoliths orbit slowly; Ramiel crystalline core bobs & rotates (`Y = +3.2`); AT-Field pulsing hex dome activates when `needsYouCount > 0`. Clicking opens Core/Ops inspection. |
-| **Inner Ring (Bot & Squad Hangar)** | `R = 14`, `Y = 0` | Elevated hexagonal Squad Catapult Platforms + Bot Mechas (`gundam-command`, `gundam-assault`, `eva-unit-01`, `eva-unit-00`, `orbital-support`, or custom Forge `.glb`) | Bots grouped by Squad angle sectors; Squad color tints platform trim, mecha armor accent, thruster glow, and aura ring. Working bots hover with animated thruster cones, Fin-Funnels (Gundam) or umbilical power cable (EVA). Projected HTML tactical nameplates show name, state, `%`, agent. |
-| **Outer Ring (Compute Carriers & Worker Pods)** | `R = 26`, `Y = 0` | `host-carrier` Fortresses + 5 animated 3D vertical bar gauges (`CPU`, `RAM`, `DISK`, `GPU`, `VRAM`) + orbiting `worker-pod` units | Each Host Carrier displays online/offline hull material, Rex session halo ring, and orbiting Worker Drop Pods colored by attributed Squad/state (`working`, `permission`, `stalled`, `succeeded`, `failed`). |
-| **3D Plasma Beam Conduits** | `R = 14 -> R = 26`, `Y = 1.5..6.5` | Elevated cubic-Bezier `TubeGeometry` conduits + traveling glowing energy pulse spheres | Strictly drawn only for verified Bot-to-Worker attribution (exact dispatch/workspace/folder match — zero substring name guessing). Highlighted on hover/selection. |
-| **High-Orbit Knowledge & Capability Ring** | `R = 20`, `Y = +10` | 4 orbital stations at 90° intervals: `wiki-spire`, `memory-cube`, `skill-cartridge`, `mcp-pylon` | Slow orbital drift, vertical data-link beams to MAGI Core, live metric badges (`pages`, `memories`, `skills`, `servers`). Clicking opens the corresponding Knowledge tab (`LLM WIKI`, `MEMORY`, `SKILLS`, `MCP`). |
+| **Center GeoFront Core** | `(0, 0, 0)`, `R = 0..6` | `nerv-magi-core` + `ramiel-octahedron` + Psycho-Frame Ring + Hex GeoFront Shader Floor + AT-Field Barrier | MAGI Triad monoliths on stepped octagonal dais; Ramiel crystalline core bobs & rotates (`Y = +6.2`); AT-Field pulsing hex dome activates when `needsYouCount > 0`. Clicking opens Core/Ops inspection. |
+| **Inner Ring (Bot & Squad Hangar)** | Dynamic `R >= 14`, `Y = 0` | Elevated hexagonal Squad Catapult Platforms + Bot Mechas (`gundam-command`, `gundam-assault`, `eva-unit-01`, `eva-unit-00`, `orbital-support`, or custom Forge `.glb`) | Bots grouped by Squad angle sectors; Squad color tints platform trim, mecha armor accent, thruster glow, and aura ring. Working bots hover with animated thruster cones, Fin-Funnels (Gundam) or umbilical power cable (EVA). Projected HTML tactical nameplates show name, state, `%`, agent. |
+| **Outer Ring (Compute Carriers & Worker Pods)** | Dynamic `R >= 26`, `Y = 0` | `host-carrier` Fortresses + 5 animated 3D vertical bar gauges (`CPU`, `RAM`, `DISK`, `GPU`, `VRAM`) + orbiting `worker-pod` units | Each Host Carrier displays online/offline hull material, Rex session halo ring, and orbiting Worker Drop Pods colored by attributed Squad/state (`working`, `permission`, `stalled`, `succeeded`, `failed`). |
+| **3D Plasma Beam Conduits** | Inner -> Outer Ring, `Y = 1.5..6.5` | Elevated cubic-Bezier `TubeGeometry` conduits + traveling glowing energy pulse spheres | Strictly drawn only for verified Bot-to-Worker attribution (exact dispatch/workspace/folder match — zero substring name guessing). Highlighted on hover/selection. |
+| **High-Orbit Knowledge & Capability Ring** | `R = 20`, `Y = +12.5` | 4 orbital stations at 90° intervals: `wiki-spire`, `memory-cube`, `skill-cartridge`, `mcp-pylon` | Slow orbital drift, vertical data-link beams to MAGI Core, live metric badges (`pages`, `memories`, `skills`, `servers`). Clicking opens the corresponding Knowledge tab (`LLM WIKI`, `MEMORY`, `SKILLS`, `MCP`). |
 
 ### Camera Presets & Doctrine Modes
 - **Camera Presets**: `[1]` Overview `(0, 26, 44)`, `[2]` Bot Hangar `(0, 11, 23)`, `[3]` Host Carriers `(0, 18, 38)`, `[4]` Knowledge Orbit `(0, 22, 30)`, `[5]` Cinematic Auto-Tour (smooth orbital sweep), `[F]` Focus Selected Entity.
@@ -178,7 +178,7 @@ Total vendor size: **~1.46 MiB** across 8 files, max single file **~521 KiB** (`
 | 7 | `src/telemetry.ts`: Multi-host fleet discovery, strict Bot-to-Worker attribution, CPU/RAM/Disk/GPU, Rex 1.0.1, RSI Eval, Ops Feed | Spec §4 | done |
 | 8 | `src/orca-kernel.ts`: Path-jailed Bot `SOUL.md`/`MEMORY.md`/`memory/*.md`/`skills/`, Squad CRUD, Items, Chats, Worker control, Rex actions, LLM Wiki, MCP redaction & tools | Spec §4 | done |
 | 9 | `src/worker.ts`: Orca worker lifecycle, all `hq3d.*` RPC handlers, Loopback Wall Server (`:19779`), SSE, `isTrustedLoopbackMutation`, `/favicon.ico` `204` | Spec §5 | done |
-| 10 | `assets/app/scene3d.mjs`: Three.js PBR + `GLTFLoader` GeoFront Core, R=14 Squad/Bot Mechas, R=26 Host Carriers/Worker Pods, Plasma Conduits, Y=+10 Knowledge Orbit, 3 Doctrines, Presets `1-5`/`F`, Raycasting, WebGL fallback | Spec §6 | done |
-| 11 | `assets/app/drawer.mjs` & `main.mjs` & `styles.css` & `src/panel.html`: Top HUD, 7-tab Tactical Drawer (`INSPECT & CONTROL`, `BOTS & TEAMS`, `LLM WIKI`, `MEMORY`, `SKILLS`, `MCP`, `SCULTA FORGE`), Ops/Alerts strip, `[K]` Intent modal, 1080p recording | Spec §6 | done |
-| 12 | `src/worker.test.ts`: Comprehensive `node:test` coverage (13 blueprints, Forge export/rollback, CLI injection, path jails, secret redaction, CSRF/token security, Squads/Wiki/Memory/Skills/MCP) | Spec §7 | done |
-| 13 | Verification: `tsc --noEmit`, `npm test`, `orca plugin validate . --json`, `0` CJK / private-data grep, file size `< 1 MiB`, total `< 15 MiB`, commit & push | Spec §7 | done |
+| 10 | `assets/app/scene3d.mjs`: Three.js PBR + `GLTFLoader` GeoFront Core, Squad-clustered dynamic Bot & Host rings, GPU resource disposal + `THREE.Timer`/`PCFShadowMap`, Plasma Conduits, `Y=+12.5` Knowledge Orbit, 3 Doctrines, Presets `1-5`/`F`, Raycasting, Context-Loss/WebGL fallback | Spec §6 / R1 | done |
+| 11 | `assets/app/drawer.mjs` & `main.mjs` & `styles.css` & `panel.html`: Top HUD, 7-tab Tactical Drawer, edit-safe polling, `getBlueprintSource` + auto-preview Forge, Worker inspection, inline Squad rename, token scrubbing & CSP headers | Spec §6 / R1 | done |
+| 12 | `src/worker.test.ts`: Comprehensive `node:test` coverage (13 blueprints, Forge export/64 KiB cap/rollback, CLI envelope/injection, path & pre-jail symlink safety, secret redaction, CSRF/token/CSP security, Squads/Wiki/Memory/Skills/MCP) | Spec §7 / R1 | done |
+| 13 | Verification: `tsc --noEmit`, `npm test`, `orca plugin validate . --json`, `orca plugin check . --json`, `0` CJK / private-data / hardcoded-UUID grep, file size `< 1 MiB`, total `< 15 MiB`, commit & push | Spec §7 / R1 | done |

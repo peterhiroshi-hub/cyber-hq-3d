@@ -36,10 +36,6 @@ declare module 'orca/worker' {
     register(id: string, handler: (...args: unknown[]) => unknown): void
   }
 
-  export interface OrcaStatusBarApi {
-    update(id: string, props: { text?: string; tooltip?: string; tone?: string; icon?: string; command?: string }): void
-  }
-
   export interface OrcaEventsApi {
     on(event: string, handler: (payload: unknown) => void): void
   }
@@ -56,7 +52,6 @@ declare module 'orca/worker' {
     settings: OrcaSettingsApi
     panels: OrcaPanelsApi
     commands: OrcaCommandsApi
-    statusBar?: OrcaStatusBarApi
     events: OrcaEventsApi
     log?: OrcaLogger
   }

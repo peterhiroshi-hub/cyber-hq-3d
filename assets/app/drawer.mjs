@@ -18,12 +18,12 @@ const SQUAD_COLORS = [
 const STARTER_FORGE_SCRIPT = `frame = box(0.45, 0.30, 0.55, at=(0, 0, 0.90))
   | add(box(0.24, 0.20, 0.60, at=(-0.20, 0, 0.30)))
   | add(box(0.24, 0.20, 0.60, at=(0.20, 0, 0.30)))
-  | bevel(sharp, 0.02)
+  | bevel(sharp, 0.008)
   | mat("chassis", color=(0.18, 0.22, 0.30), metallic=0.80, roughness=0.28)
 
 armor = box(0.68, 0.40, 0.36, at=(0, 0.02, 1.04))
   | add(box(0.28, 0.28, 0.26, at=(0, 0.02, 1.44)))
-  | bevel(sharp, 0.02)
+  | bevel(sharp, 0.008)
   | mat("armor", color=(0.00, 0.94, 1.00), metallic=0.58, roughness=0.22)
 
 visor = box(0.22, 0.08, 0.08, at=(0, 0.16, 1.44))
@@ -53,6 +53,23 @@ function downloadBase64File(b64, filename, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1500)
 }
 
+function renderWikiTreeNodes(nodes, depth = 0) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return ''
+  return nodes
+    .map((n) => {
+      const pad = depth * 12
+      const kids = Array.isArray(n.children) && n.children.length > 0 ? renderWikiTreeNodes(n.children, depth + 1) : ''
+      return `
+        <div class="feed-row" style="padding-left:${pad + 6}px">
+          <span>${depth > 0 ? '└ ' : ''}${esc(n.title || n.id)}${n.kind ? ` <span class="badge">${esc(n.kind)}</span>` : ''}</span>
+          <button class="btn" data-wiki-read="${esc(n.id)}">READ</button>
+        </div>
+        ${kids}
+      `
+    })
+    .join('')
+}
+
 export class CommandDrawer {
   constructor(bodyEl, tabsEl, apiRequest, toastFn, onRefresh) {
     this.bodyEl = bodyEl
@@ -65,6 +82,10 @@ export class CommandDrawer {
     this.snap = null
     this.selection = { kind: 'core', id: 'magi-core' }
     this.botDetail = null
+    this.botDetailReqSeq = 0
+    this.botDetailLoadingId = ''
+    this.botDetailFailedId = ''
+    this.inspectedWorker = null
     this.wikiState = { tree: null, page: null, search: null, lintOut: '' }
     this.memoryState = { bots: [], matches: null, query: '' }
     this.skillsState = { skills: [], filter: 'all', selectedContent: '', selectedName: '' }
@@ -72,21 +93,39 @@ export class CommandDrawer {
     this.forgeState = {
       code: STARTER_FORGE_SCRIPT,
       compileResult: null,
+      compiling: false,
       preview: null,
       assignKind: 'bot',
       assignId: ''
     }
     this.armedStopDispatch = ''
+    this.renamingSquadId = ''
+    this.dirtyFields = new Set()
 
     this.tabsEl.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-tab]')
       if (!btn) return
       this.setTab(btn.dataset.tab)
     })
+
+    this.bodyEl.addEventListener('input', (e) => {
+      if (e.target && e.target.id) this.dirtyFields.add(e.target.id)
+    })
+  }
+
+  async safeRun(fn) {
+    try {
+      await fn()
+    } catch (err) {
+      this.toast(`Action failed: ${err?.message || err}`)
+    }
   }
 
   setTab(tab) {
     this.activeTab = tab
+    this.dirtyFields.clear()
+    this.renamingSquadId = ''
+    this.botDetailFailedId = ''
     for (const el of this.tabsEl.querySelectorAll('[data-tab]')) {
       el.classList.toggle('active', el.dataset.tab === tab)
     }
@@ -103,13 +142,20 @@ export class CommandDrawer {
     if (!this.selection.id && snap?.bots?.length) {
       this.selection = { kind: 'bot', id: snap.bots[0].id, botName: snap.bots[0].name }
     }
-    if (this.activeTab !== 'forge') {
-      this.render()
+    const ae = document.activeElement
+    const isEditing = Boolean(
+      ae && this.bodyEl.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')
+    )
+    if (this.activeTab === 'forge' || isEditing || this.dirtyFields.size > 0 || Boolean(this.renamingSquadId)) {
+      return
     }
+    this.render()
   }
 
   selectEntity(pick) {
     this.selection = pick || { kind: 'core', id: 'magi-core' }
+    this.botDetailFailedId = ''
+    this.inspectedWorker = null
     if (pick?.kind === 'knowledge' && pick.tab) {
       this.setTab(pick.tab)
       return
@@ -117,14 +163,63 @@ export class CommandDrawer {
     this.setTab('inspect')
   }
 
+  async openInForge({ kind, id, blueprintId, customModelKey, colorHex }) {
+    this.forgeState.assignKind = kind
+    this.forgeState.assignId = id
+    this.forgeState.compileResult = null
+    await this.safeRun(async () => {
+      const src = await this.apiRequest('hq3d.getBlueprintSource', { blueprintId, customModelKey, colorHex })
+      if (src?.ok && src.code) {
+        this.forgeState.code = src.code
+      }
+    })
+    this.setTab('forge')
+  }
+
+  async compileForgeCurrent() {
+    if (this.forgeState.compiling) return
+    this.forgeState.compiling = true
+    try {
+      const out = await this.apiRequest('hq3d.compileSculta', { code: this.forgeState.code, strict: true })
+      this.forgeState.compileResult = out
+    } catch (err) {
+      this.forgeState.compileResult = { ok: false, error: err?.message || String(err) }
+    } finally {
+      this.forgeState.compiling = false
+    }
+    if (this.activeTab === 'forge') {
+      this.render()
+    }
+  }
+
   async loadTabData(tab) {
     try {
       if (tab === 'inspect' && this.selection?.kind === 'bot') {
-        this.botDetail = await this.apiRequest('hq3d.getBotDetail', {
-          botId: this.selection.id,
-          botName: this.selection.botName
-        })
-        this.render()
+        const botId = this.selection.id
+        if (!botId || this.botDetailLoadingId === botId) return
+        const reqSeq = ++this.botDetailReqSeq
+        this.botDetailLoadingId = botId
+        try {
+          const res = await this.apiRequest('hq3d.getBotDetail', {
+            botId: this.selection.id,
+            botName: this.selection.botName
+          })
+          if (reqSeq !== this.botDetailReqSeq) return
+          if (!res || res.ok === false) {
+            this.botDetailFailedId = botId
+            return
+          }
+          this.botDetailFailedId = ''
+          this.botDetail = res
+          this.render()
+        } catch (err) {
+          this.botDetailFailedId = botId
+          throw err
+        } finally {
+          if (this.botDetailLoadingId === botId) {
+            this.botDetailLoadingId = ''
+          }
+        }
       } else if (tab === 'wiki' && !this.wikiState.tree) {
         this.wikiState.tree = await this.apiRequest('hq3d.wikiQuery', {
           action: 'tree',
@@ -140,12 +235,17 @@ export class CommandDrawer {
         this.skillsState.skills = res?.skills || []
         this.render()
       } else if (tab === 'mcp') {
-        const res = await this.apiRequest('hq3d.mcpQuery', { botName: this.mcpState.botFilter || undefined })
+        const res = await this.apiRequest('hq3d.mcpQuery', {
+          action: 'list',
+          botName: this.mcpState.botFilter || undefined
+        })
         this.mcpState.servers = res?.servers || []
         this.render()
+      } else if (tab === 'forge' && !this.forgeState.compileResult && !this.forgeState.compiling) {
+        await this.compileForgeCurrent()
       }
     } catch (err) {
-      this.toast(`Load error: ${err.message || err}`)
+      this.toast(`Load error: ${err?.message || err}`)
     }
   }
 
@@ -181,6 +281,72 @@ export class CommandDrawer {
 
   renderInspect() {
     const sel = this.selection || { kind: 'core', id: 'magi-core' }
+
+    if (sel.kind === 'worker') {
+      const w = (this.snap.workers || []).find((x) => x.id === sel.id)
+      if (!w) {
+        this.bodyEl.innerHTML = '<div class="card">Worker pod is no longer active.</div>'
+        return
+      }
+      const inspOut =
+        this.inspectedWorker && this.inspectedWorker.dispatchId === w.dispatchId
+          ? this.inspectedWorker.raw
+          : null
+
+      this.bodyEl.innerHTML = `
+        <div class="card">
+          <div class="card-title">
+            <span>WORKER POD · ${esc(w.title)}</span>
+            <span class="badge ${w.state === 'working' ? 'ok' : w.state === 'failed' ? 'crit' : 'warn'}">${esc(w.state.toUpperCase())}${w.stalled ? ' · STALLED' : ''}</span>
+          </div>
+          <div class="row">
+            <span class="badge">HOST: ${esc(w.host)}</span>
+            <span class="badge">AGENT: ${esc(w.agent)}</span>
+            ${w.branch ? `<span class="badge">BRANCH: ${esc(w.branch)}</span>` : ''}
+            ${w.bot ? `<span class="badge ok">BOT: ${esc(w.bot)}</span>` : '<span class="badge">UNATTRIBUTED</span>'}
+          </div>
+          ${w.workspacePath ? `<div class="badge">${esc(w.workspacePath)}</div>` : ''}
+          ${w.dispatchId ? `<div class="badge">DISPATCH: ${esc(w.dispatchId)}</div>` : ''}
+          <div class="row">
+            ${w.workspaceId ? `<button class="btn" id="btn-worker-open-ws">OPEN WORKSPACE</button>` : ''}
+            ${w.dispatchId ? `<button class="btn ok" id="btn-worker-inspect">INSPECT WORKER</button>` : ''}
+            ${w.dispatchId ? `<button class="btn crit" id="btn-worker-stop">${this.armedStopDispatch === w.dispatchId ? 'CONFIRM STOP' : 'STOP WORKER'}</button>` : ''}
+            ${w.bot ? `<button class="btn" id="btn-worker-goto-bot">BOT: ${esc(w.bot)}</button>` : ''}
+          </div>
+          ${inspOut ? `<pre class="pre-box">${esc(JSON.stringify(inspOut, null, 2))}</pre>` : ''}
+        </div>
+      `
+
+      this.bodyEl.querySelector('#btn-worker-open-ws')?.addEventListener('click', () => this.safeRun(async () => {
+        const res = await this.apiRequest('hq3d.openSession', { workspaceId: w.workspaceId, terminalId: w.terminalId })
+        this.toast(res?.detail || 'Opened workspace')
+      }))
+      this.bodyEl.querySelector('#btn-worker-inspect')?.addEventListener('click', () => this.safeRun(async () => {
+        const res = await this.apiRequest('hq3d.inspectWorker', { dispatchId: w.dispatchId })
+        if (res?.ok && res.raw) {
+          this.inspectedWorker = { dispatchId: w.dispatchId, raw: res.raw }
+          this.render()
+        }
+        this.toast(res?.ok ? 'Worker inspected' : res?.detail || 'Failed')
+      }))
+      this.bodyEl.querySelector('#btn-worker-stop')?.addEventListener('click', () => this.safeRun(async () => {
+        if (this.armedStopDispatch !== w.dispatchId) {
+          this.armedStopDispatch = w.dispatchId
+          this.render()
+          return
+        }
+        this.armedStopDispatch = ''
+        const res = await this.apiRequest('hq3d.stopWorker', { dispatchId: w.dispatchId, confirm: true })
+        this.toast(res?.detail || 'Stop requested')
+        this.onRefresh()
+      }))
+      this.bodyEl.querySelector('#btn-worker-goto-bot')?.addEventListener('click', () => {
+        const b = this.snap.bots.find((x) => x.name === w.bot)
+        if (b) this.selectEntity({ kind: 'bot', id: b.id, botName: b.name })
+      })
+      return
+    }
+
     if (sel.kind === 'bot') {
       const bot = this.snap.bots.find((b) => b.id === sel.id || b.name === sel.botName) || this.snap.bots[0]
       if (!bot) {
@@ -188,7 +354,7 @@ export class CommandDrawer {
         return
       }
       const det = this.botDetail?.bot?.id === bot.id ? this.botDetail : null
-      if (!det) {
+      if (!det && this.botDetailLoadingId !== bot.id && this.botDetailFailedId !== bot.id) {
         this.loadTabData('inspect')
       }
       const squad = this.snap.squads.find((s) => s.id === bot.squadId)
@@ -269,67 +435,113 @@ export class CommandDrawer {
               </div>
             </div>
           `).join('') || '<span class="badge">No active workers</span>'}
+          ${this.inspectedWorker && workers.some((w) => w.dispatchId === this.inspectedWorker.dispatchId)
+            ? `<pre class="pre-box">${esc(JSON.stringify(this.inspectedWorker.raw, null, 2))}</pre>`
+            : ''}
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>CONNECTORS · SKILLS · MCP · MEMORY FILES</span></div>
+          <div class="row">
+            <span class="badge">MEMORY: ${det?.memoryLines ?? 0}/${det?.memorySoftCap ?? 20}L</span>
+            <span class="badge">NOTES: ${det?.memoryFiles?.length ?? 0}</span>
+            <span class="badge">SKILLS: ${det?.skills?.length ?? 0}</span>
+            <span class="badge">MCP: ${det?.mcpTools?.length ?? 0}</span>
+          </div>
+          ${(det?.connectors || []).map((c) => `
+            <div class="feed-row">
+              <span>${esc(c.service)} (${esc(c.tool)}) ${c.account ? `· ${esc(c.account)}` : ''}</span>
+              <span class="badge ${c.signedIn ? 'ok' : 'warn'}">${c.signedIn ? 'SIGNED IN' : 'OFFLINE'}</span>
+            </div>
+          `).join('')}
+          ${(det?.skills || []).map((sk) => `
+            <div class="feed-row"><span>[SKILL] ${esc(sk.name)}</span><span class="badge">${esc(sk.description.slice(0, 40))}</span></div>
+          `).join('')}
+          ${(det?.mcpTools || []).map((t) => `
+            <div class="feed-row"><span>[MCP] ${esc(t.name)}</span><span class="badge">${esc(t.target)}</span></div>
+          `).join('')}
+          ${(det?.memoryFiles || []).slice(0, 4).map((mf) => `
+            <div class="feed-row"><span>[NOTE] ${esc(mf.name)}</span><span class="badge">${mf.preview.split('\n').length}L</span></div>
+          `).join('')}
         </div>
       `
 
-      this.bodyEl.querySelector('#btn-open-bot-orca')?.addEventListener('click', async () => {
+      this.bodyEl.querySelector('#btn-open-bot-orca')?.addEventListener('click', () => this.safeRun(async () => {
         const res = await this.apiRequest('hq3d.openBotChat', { botName: bot.name })
         this.toast(res?.detail || 'Requested Orca chat open')
-      })
-      this.bodyEl.querySelector('#btn-bot-rex-term')?.addEventListener('click', async () => {
+      }))
+      this.bodyEl.querySelector('#btn-bot-rex-term')?.addEventListener('click', () => this.safeRun(async () => {
         const res = await this.apiRequest('hq3d.rexAction', { action: 'launchTerm', host: bot.botHost, sessionLabel: bot.shortName })
         this.toast(res?.detail || 'Rex term launched')
-      })
+      }))
       this.bodyEl.querySelector('#btn-bot-to-forge')?.addEventListener('click', () => {
-        this.forgeState.assignKind = 'bot'
-        this.forgeState.assignId = bot.id
-        this.setTab('forge')
+        this.openInForge({
+          kind: 'bot',
+          id: bot.id,
+          blueprintId: bot.blueprintId,
+          customModelKey: bot.customModelKey,
+          colorHex: squad?.colorHex
+        })
       })
-      this.bodyEl.querySelector('#btn-send-bot-msg')?.addEventListener('click', async () => {
+      this.bodyEl.querySelector('#btn-send-bot-msg')?.addEventListener('click', () => this.safeRun(async () => {
         const type = this.bodyEl.querySelector('#bot-msg-type').value
         const subject = this.bodyEl.querySelector('#bot-msg-subject').value
         const body = this.bodyEl.querySelector('#bot-msg-body').value
         const res = await this.apiRequest('hq3d.sendBotMessage', { targetKind: 'bot', targetId: bot.name, type, subject, body })
+        this.dirtyFields.delete('bot-msg-subject')
+        this.dirtyFields.delete('bot-msg-body')
         this.toast(res?.ok ? `Dispatched to ${bot.name}` : res?.receipts?.[0]?.detail || 'Failed')
-      })
-      this.bodyEl.querySelector('#btn-save-soul')?.addEventListener('click', async () => {
+      }))
+      this.bodyEl.querySelector('#btn-save-soul')?.addEventListener('click', () => this.safeRun(async () => {
         const content = this.bodyEl.querySelector('#bot-soul-editor').value
         const res = await this.apiRequest('hq3d.updateBotSoul', { botDir: bot.dirName, content })
+        if (res?.ok) {
+          this.dirtyFields.delete('bot-soul-editor')
+          this.botDetailFailedId = ''
+        }
         this.toast(res?.ok ? 'SOUL.md saved (backup created)' : res?.error || 'Save failed')
-      })
-      this.bodyEl.querySelector('#btn-add-item')?.addEventListener('click', async () => {
+      }))
+      this.bodyEl.querySelector('#btn-add-item')?.addEventListener('click', () => this.safeRun(async () => {
         const title = this.bodyEl.querySelector('#new-item-title').value
         const res = await this.apiRequest('hq3d.manageItem', { action: 'add', botName: bot.name, title })
+        this.dirtyFields.delete('new-item-title')
+        this.botDetailFailedId = ''
         this.toast(res?.detail || 'Item added')
         this.loadTabData('inspect')
-      })
+      }))
       for (const el of this.bodyEl.querySelectorAll('[data-open-chat]')) {
-        el.addEventListener('click', async () => {
+        el.addEventListener('click', () => this.safeRun(async () => {
           const res = await this.apiRequest('hq3d.openBotChat', { botName: bot.name, chatId: el.dataset.openChat })
           this.toast(res?.detail || 'Opened chat')
-        })
+        }))
       }
       for (const el of this.bodyEl.querySelectorAll('[data-done-item]')) {
-        el.addEventListener('click', async () => {
+        el.addEventListener('click', () => this.safeRun(async () => {
           const res = await this.apiRequest('hq3d.manageItem', { action: 'done', botName: bot.name, number: Number(el.dataset.doneItem) })
+          this.botDetailFailedId = ''
           this.toast(res?.detail || 'Item closed')
           this.loadTabData('inspect')
-        })
+        }))
       }
       for (const el of this.bodyEl.querySelectorAll('[data-open-ws]')) {
-        el.addEventListener('click', async () => {
+        el.addEventListener('click', () => this.safeRun(async () => {
           const res = await this.apiRequest('hq3d.openSession', { workspaceId: el.dataset.openWs })
           this.toast(res?.detail || 'Opened workspace')
-        })
+        }))
       }
       for (const el of this.bodyEl.querySelectorAll('[data-inspect-w]')) {
-        el.addEventListener('click', async () => {
-          const res = await this.apiRequest('hq3d.inspectWorker', { dispatchId: el.dataset.inspectW })
+        el.addEventListener('click', () => this.safeRun(async () => {
+          const id = el.dataset.inspectW
+          const res = await this.apiRequest('hq3d.inspectWorker', { dispatchId: id })
+          if (res?.ok && res.raw) {
+            this.inspectedWorker = { dispatchId: id, raw: res.raw }
+            this.render()
+          }
           this.toast(res?.ok ? 'Worker inspected' : res?.detail || 'Failed')
-        })
+        }))
       }
       for (const el of this.bodyEl.querySelectorAll('[data-stop-w]')) {
-        el.addEventListener('click', async () => {
+        el.addEventListener('click', () => this.safeRun(async () => {
           const id = el.dataset.stopW
           if (this.armedStopDispatch !== id) {
             this.armedStopDispatch = id
@@ -340,7 +552,7 @@ export class CommandDrawer {
           const res = await this.apiRequest('hq3d.stopWorker', { dispatchId: id, confirm: true })
           this.toast(res?.detail || 'Stop requested')
           this.onRefresh()
-        })
+        }))
       }
       return
     }
@@ -369,15 +581,21 @@ export class CommandDrawer {
           <div class="card-title"><span>HOST WORKER PODS (${this.snap.workers.filter((w) => w.host === host.id).length})</span></div>
           ${this.snap.workers.filter((w) => w.host === host.id).map((w) => `
             <div class="feed-row">
-              <span>${esc(w.title)} · ${esc(w.bot || 'unattributed')} · ${esc(w.state)}</span>
+              <span style="cursor:pointer" data-pick-worker="${esc(w.id)}">${esc(w.title)} · ${esc(w.bot || 'unattributed')} · ${esc(w.state)}</span>
             </div>
           `).join('') || '<span class="badge">No worker pods</span>'}
         </div>
       `
-      this.bodyEl.querySelector('#btn-host-rex')?.addEventListener('click', async () => {
+      this.bodyEl.querySelector('#btn-host-rex')?.addEventListener('click', () => this.safeRun(async () => {
         const res = await this.apiRequest('hq3d.rexAction', { action: 'launchTerm', host: host.id })
         this.toast(res?.detail || 'Rex term launched')
-      })
+      }))
+      for (const el of this.bodyEl.querySelectorAll('[data-pick-worker]')) {
+        el.addEventListener('click', () => {
+          const w = this.snap.workers.find((x) => x.id === el.dataset.pickWorker)
+          if (w) this.selectEntity({ kind: 'worker', id: w.id, botName: w.bot })
+        })
+      }
       return
     }
 
@@ -443,10 +661,18 @@ export class CommandDrawer {
           <div class="card-title">
             <span style="color:${esc(sq.colorHex)}">${esc(sq.name)} (${sq.botIds.length})</span>
             <div class="row">
+              <button class="btn" data-sq-forge="${esc(sq.id)}">FORGE</button>
               <button class="btn" data-sq-rename="${esc(sq.id)}">RENAME</button>
               ${squads.length > 1 ? `<button class="btn crit" data-sq-disband="${esc(sq.id)}">DISBAND</button>` : ''}
             </div>
           </div>
+          ${this.renamingSquadId === sq.id ? `
+            <div class="row">
+              <input class="input" id="inline-rename-sq" value="${esc(sq.name)}" style="flex:1" />
+              <button class="btn ok" data-sq-rename-save="${esc(sq.id)}">SAVE</button>
+              <button class="btn" id="btn-sq-rename-cancel">CANCEL</button>
+            </div>
+          ` : ''}
           <div class="swatch-grid">
             ${SQUAD_COLORS.map(([cname, hex]) => `
               <button class="swatch ${sq.color === cname ? 'active' : ''}" style="background:${hex}" title="${cname}" data-sq-col="${esc(sq.id)}" data-col="${cname}"></button>
@@ -480,69 +706,106 @@ export class CommandDrawer {
       `).join('')}
     `
 
-    this.bodyEl.querySelector('#btn-create-squad')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-create-squad')?.addEventListener('click', () => this.safeRun(async () => {
       const name = this.bodyEl.querySelector('#new-squad-name').value
       const res = await this.apiRequest('hq3d.manageSquad', { action: 'create', name })
+      this.dirtyFields.delete('new-squad-name')
       this.toast(res?.detail || 'Squad created')
       this.onRefresh()
-    })
+    }))
 
-    this.bodyEl.querySelector('#btn-propose-bot')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-propose-bot')?.addEventListener('click', () => this.safeRun(async () => {
       const name = this.bodyEl.querySelector('#propose-bot-name').value
       const agent = this.bodyEl.querySelector('#propose-bot-agent').value
       const purpose = this.bodyEl.querySelector('#propose-bot-purpose').value
       const res = await this.apiRequest('hq3d.proposeBot', { name, agent, purpose })
+      this.dirtyFields.delete('propose-bot-name')
+      this.dirtyFields.delete('propose-bot-purpose')
       this.toast(res?.detail || 'Bot proposed')
-    })
+    }))
 
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-col]')) {
-      el.addEventListener('click', async () => {
-        await this.apiRequest('hq3d.manageSquad', { action: 'setColor', squadId: el.dataset.sqCol, color: el.dataset.col })
-        this.onRefresh()
-      })
-    }
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-hex]')) {
-      el.addEventListener('change', async () => {
-        await this.apiRequest('hq3d.manageSquad', { action: 'setColor', squadId: el.dataset.sqHex, color: el.value })
-        this.onRefresh()
-      })
-    }
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-bp]')) {
-      el.addEventListener('change', async () => {
-        await this.apiRequest('hq3d.manageSquad', { action: 'setBlueprint', squadId: el.dataset.sqBp, blueprintId: el.value })
-        this.onRefresh()
-      })
-    }
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-addbot]')) {
-      el.addEventListener('change', async () => {
-        if (!el.value) return
-        await this.apiRequest('hq3d.manageSquad', { action: 'assignBot', squadId: el.dataset.sqAddbot, botId: el.value })
-        this.onRefresh()
-      })
-    }
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-eject]')) {
-      el.addEventListener('click', async () => {
-        await this.apiRequest('hq3d.manageSquad', { action: 'ejectBot', squadId: el.dataset.sqEject, botId: el.dataset.bot })
-        this.onRefresh()
-      })
-    }
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-rename]')) {
-      el.addEventListener('click', async () => {
-        const nextName = window.prompt('Rename Squad:')
-        if (nextName) {
-          await this.apiRequest('hq3d.manageSquad', { action: 'rename', squadId: el.dataset.sqRename, name: nextName })
-          this.onRefresh()
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-forge]')) {
+      el.addEventListener('click', () => {
+        const sq = squads.find((s) => s.id === el.dataset.sqForge)
+        if (sq) {
+          this.openInForge({
+            kind: 'squad',
+            id: sq.id,
+            blueprintId: sq.blueprintId,
+            customModelKey: sq.customModelKey,
+            colorHex: sq.colorHex
+          })
         }
       })
     }
-    for (const el of this.bodyEl.querySelectorAll('[data-sq-disband]')) {
-      el.addEventListener('click', async () => {
-        await this.apiRequest('hq3d.manageSquad', { action: 'disband', squadId: el.dataset.sqDisband })
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-col]')) {
+      el.addEventListener('click', () => this.safeRun(async () => {
+        await this.apiRequest('hq3d.manageSquad', { action: 'setColor', squadId: el.dataset.sqCol, color: el.dataset.col })
         this.onRefresh()
+      }))
+    }
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-hex]')) {
+      el.addEventListener('change', () => this.safeRun(async () => {
+        await this.apiRequest('hq3d.manageSquad', { action: 'setColor', squadId: el.dataset.sqHex, color: el.value })
+        this.onRefresh()
+      }))
+    }
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-bp]')) {
+      el.addEventListener('change', () => this.safeRun(async () => {
+        await this.apiRequest('hq3d.manageSquad', { action: 'setBlueprint', squadId: el.dataset.sqBp, blueprintId: el.value })
+        this.onRefresh()
+      }))
+    }
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-addbot]')) {
+      el.addEventListener('change', () => this.safeRun(async () => {
+        if (!el.value) return
+        await this.apiRequest('hq3d.manageSquad', { action: 'assignBot', squadId: el.dataset.sqAddbot, botId: el.value })
+        this.onRefresh()
+      }))
+    }
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-eject]')) {
+      el.addEventListener('click', () => this.safeRun(async () => {
+        await this.apiRequest('hq3d.manageSquad', { action: 'ejectBot', squadId: el.dataset.sqEject, botId: el.dataset.bot })
+        this.onRefresh()
+      }))
+    }
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-rename]')) {
+      el.addEventListener('click', () => {
+        this.renamingSquadId = el.dataset.sqRename
+        this.render()
       })
     }
+    this.bodyEl.querySelector('#btn-sq-rename-cancel')?.addEventListener('click', () => {
+      this.renamingSquadId = ''
+      this.dirtyFields.delete('inline-rename-sq')
+      this.render()
+    })
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-rename-save]')) {
+      el.addEventListener('click', () => this.safeRun(async () => {
+        const nextName = this.bodyEl.querySelector('#inline-rename-sq')?.value || ''
+        if (!nextName.trim()) {
+          this.toast('Squad name required')
+          return
+        }
+        const res = await this.apiRequest('hq3d.manageSquad', {
+          action: 'rename',
+          squadId: el.dataset.sqRenameSave,
+          name: nextName.trim()
+        })
+        this.renamingSquadId = ''
+        this.dirtyFields.delete('inline-rename-sq')
+        this.toast(res?.detail || 'Squad renamed')
+        this.onRefresh()
+      }))
+    }
+    for (const el of this.bodyEl.querySelectorAll('[data-sq-disband]')) {
+      el.addEventListener('click', () => this.safeRun(async () => {
+        await this.apiRequest('hq3d.manageSquad', { action: 'disband', squadId: el.dataset.sqDisband })
+        this.onRefresh()
+      }))
+    }
     for (const el of this.bodyEl.querySelectorAll('[data-sq-bcast]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const sid = el.dataset.sqBcast
         const body = this.bodyEl.querySelector(`[data-sq-bcast-txt="${sid}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.sendBotMessage', {
@@ -553,7 +816,7 @@ export class CommandDrawer {
           body
         })
         this.toast(res?.ok ? 'Squadron broadcast sent' : 'Broadcast failed')
-      })
+      }))
     }
     for (const el of this.bodyEl.querySelectorAll('[data-pick-bot]')) {
       el.addEventListener('click', () => {
@@ -565,7 +828,7 @@ export class CommandDrawer {
 
   renderWiki() {
     const t = this.wikiState.tree
-    const hubId = this.snap?.config?.llmWikiHubId || ''
+    const hubId = this.snap?.config?.llmWikiHubId || t?.hubId || ''
     this.bodyEl.innerHTML = `
       <div class="card">
         <div class="card-title">
@@ -573,7 +836,7 @@ export class CommandDrawer {
           <span class="badge ${t?.available ? 'ok' : 'warn'}">${t?.available ? 'CONNECTED' : 'UNAVAILABLE'}</span>
         </div>
         <div class="row">
-          <input class="input" id="wiki-hub-id" value="${esc(hubId)}" style="flex:1" />
+          <input class="input" id="wiki-hub-id" value="${esc(hubId)}" placeholder="Notion Hub/Space UUID..." style="flex:1" />
           <button class="btn" id="btn-wiki-tree">TREE</button>
           <button class="btn warn" id="btn-wiki-lint">LINT</button>
         </div>
@@ -586,12 +849,7 @@ export class CommandDrawer {
 
       <div class="card">
         <div class="card-title"><span>PAGES &amp; SEARCH RESULTS</span></div>
-        ${(t?.nodes || []).map((n) => `
-          <div class="feed-row">
-            <span>${esc(n.title || n.id)}</span>
-            <button class="btn" data-wiki-read="${esc(n.id)}">READ</button>
-          </div>
-        `).join('') || ''}
+        ${renderWikiTreeNodes(t?.nodes || [])}
         ${(this.wikiState.search?.results || []).map((r) => `
           <div class="feed-row">
             <span>[HIT] ${esc(r.title || r.id)}</span>
@@ -616,35 +874,56 @@ export class CommandDrawer {
         </div>
         ${this.wikiState.lintOut ? `<pre class="pre-box">${esc(this.wikiState.lintOut)}</pre>` : ''}
       </div>
+
+      <div class="card">
+        <div class="card-title"><span>UPSERT WIKI PAGE</span></div>
+        <input class="input" id="wiki-upsert-title" placeholder="Compiled page title..." />
+        <textarea class="textarea" id="wiki-upsert-md" style="min-height:80px" placeholder="# Page Markdown..."></textarea>
+        <button class="btn ok" id="btn-wiki-upsert">UPSERT PAGE</button>
+      </div>
     `
 
-    this.bodyEl.querySelector('#btn-wiki-tree')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-wiki-tree')?.addEventListener('click', () => this.safeRun(async () => {
       const id = this.bodyEl.querySelector('#wiki-hub-id').value
+      this.dirtyFields.delete('wiki-hub-id')
       this.wikiState.tree = await this.apiRequest('hq3d.wikiQuery', { action: 'tree', hubId: id })
       this.render()
-    })
-    this.bodyEl.querySelector('#btn-wiki-search')?.addEventListener('click', async () => {
+    }))
+    this.bodyEl.querySelector('#btn-wiki-search')?.addEventListener('click', () => this.safeRun(async () => {
       const query = this.bodyEl.querySelector('#wiki-search-q').value
+      this.dirtyFields.delete('wiki-search-q')
       this.wikiState.search = await this.apiRequest('hq3d.wikiQuery', { action: 'search', query })
       this.render()
-    })
-    this.bodyEl.querySelector('#btn-wiki-lint')?.addEventListener('click', async () => {
+    }))
+    this.bodyEl.querySelector('#btn-wiki-lint')?.addEventListener('click', () => this.safeRun(async () => {
       const spaceId = this.bodyEl.querySelector('#wiki-hub-id').value
       const res = await this.apiRequest('hq3d.wikiAction', { action: 'lint', spaceId })
       this.wikiState.lintOut = res?.output || res?.error || 'Done'
       this.render()
-    })
-    this.bodyEl.querySelector('#btn-wiki-log')?.addEventListener('click', async () => {
+    }))
+    this.bodyEl.querySelector('#btn-wiki-log')?.addEventListener('click', () => this.safeRun(async () => {
       const spaceId = this.bodyEl.querySelector('#wiki-hub-id').value
       const entry = this.bodyEl.querySelector('#wiki-log-entry').value
       const res = await this.apiRequest('hq3d.wikiAction', { action: 'log', spaceId, entry })
+      this.dirtyFields.delete('wiki-log-entry')
       this.toast(res?.ok ? 'Appended to Wiki Log' : res?.error || 'Failed')
-    })
+    }))
+    this.bodyEl.querySelector('#btn-wiki-upsert')?.addEventListener('click', () => this.safeRun(async () => {
+      const spaceId = this.bodyEl.querySelector('#wiki-hub-id').value
+      const title = this.bodyEl.querySelector('#wiki-upsert-title').value
+      const markdown = this.bodyEl.querySelector('#wiki-upsert-md').value
+      const res = await this.apiRequest('hq3d.wikiAction', { action: 'upsert', spaceId, title, markdown })
+      if (res?.ok) {
+        this.dirtyFields.delete('wiki-upsert-title')
+        this.dirtyFields.delete('wiki-upsert-md')
+      }
+      this.toast(res?.ok ? 'Wiki page upserted' : res?.error || 'Failed')
+    }))
     for (const el of this.bodyEl.querySelectorAll('[data-wiki-read]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         this.wikiState.page = await this.apiRequest('hq3d.wikiQuery', { action: 'read', pageId: el.dataset.wikiRead })
         this.render()
-      })
+      }))
     }
   }
 
@@ -680,35 +959,49 @@ export class CommandDrawer {
               <input class="input" data-mem-forget-txt="${esc(m.botDir)}" placeholder="Exact fact text to forget..." style="flex:1" />
               <button class="btn warn" data-mem-forget="${esc(m.botDir)}">FORGET</button>
             </div>
+            ${(m.dailyNotes || []).length > 0 ? `
+              <details>
+                <summary class="badge" style="cursor:pointer">DAILY NOTES (${m.dailyNotes.length})</summary>
+                ${m.dailyNotes.map((dn) => `
+                  <div style="margin-top:6px">
+                    <span class="badge">${esc(dn.name)}</span>
+                    <pre class="pre-box">${esc(dn.content)}</pre>
+                  </div>
+                `).join('')}
+              </details>
+            ` : ''}
           </div>
         `
       }).join('') || '<div class="card"><span class="badge">No local Bot memories found</span></div>'}
     `
 
-    this.bodyEl.querySelector('#btn-mem-search')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-mem-search')?.addEventListener('click', () => this.safeRun(async () => {
       const q = this.bodyEl.querySelector('#mem-search-q').value
       this.memoryState.query = q
+      this.dirtyFields.delete('mem-search-q')
       const res = await this.apiRequest('hq3d.memoryQuery', { action: 'search', query: q })
       this.memoryState.matches = res?.matches || []
       this.render()
-    })
+    }))
     for (const el of this.bodyEl.querySelectorAll('[data-mem-add]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const dir = el.dataset.memAdd
         const fact = this.bodyEl.querySelector(`[data-mem-add-txt="${dir}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.memoryAction', { action: 'append', botDir: dir, fact })
+        this.dirtyFields.clear()
         this.toast(res?.detail || 'Memory updated')
         this.loadTabData('memory')
-      })
+      }))
     }
     for (const el of this.bodyEl.querySelectorAll('[data-mem-forget]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const dir = el.dataset.memForget
         const fact = this.bodyEl.querySelector(`[data-mem-forget-txt="${dir}"]`)?.value || ''
         const res = await this.apiRequest('hq3d.memoryAction', { action: 'forget', botDir: dir, fact })
+        this.dirtyFields.clear()
         this.toast(res?.detail || 'Fact forgotten')
         this.loadTabData('memory')
-      })
+      }))
     }
   }
 
@@ -765,21 +1058,22 @@ export class CommandDrawer {
       this.skillsState.filter = e.target.value
       this.render()
     })
-    this.bodyEl.querySelector('#btn-create-skill')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-create-skill')?.addEventListener('click', () => this.safeRun(async () => {
       const botDir = this.bodyEl.querySelector('#skill-bot-dir')?.value || ''
       const skillName = this.bodyEl.querySelector('#skill-kebab-name')?.value || ''
       const markdown = this.bodyEl.querySelector('#skill-md-body')?.value || ''
       const res = await this.apiRequest('hq3d.skillsAction', { action: 'createBotSkill', botDir, skillName, markdown })
+      if (res?.ok) this.dirtyFields.clear()
       this.toast(res?.ok ? `Created skill ${skillName}` : res?.error || 'Failed')
       this.loadTabData('skills')
-    })
+    }))
     for (const el of this.bodyEl.querySelectorAll('[data-read-skill]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const res = await this.apiRequest('hq3d.skillsQuery', { action: 'read', filePath: el.dataset.readSkill })
         this.skillsState.selectedName = el.dataset.skillName
         this.skillsState.selectedContent = res?.content || res?.error || ''
         this.render()
-      })
+      }))
     }
   }
 
@@ -830,26 +1124,27 @@ export class CommandDrawer {
       this.mcpState.botFilter = this.bodyEl.querySelector('#mcp-bot-filter')?.value || ''
       this.loadTabData('mcp')
     })
-    this.bodyEl.querySelector('#btn-mcp-add')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-mcp-add')?.addEventListener('click', () => this.safeRun(async () => {
       const botName = this.bodyEl.querySelector('#mcp-add-bot')?.value || ''
       const name = this.bodyEl.querySelector('#mcp-add-name')?.value || ''
       const target = this.bodyEl.querySelector('#mcp-add-target')?.value || ''
       const res = await this.apiRequest('hq3d.mcpAction', { action: 'add', botName, name, target })
+      if (res?.ok) this.dirtyFields.clear()
       this.toast(res?.detail || 'MCP updated')
       this.loadTabData('mcp')
-    })
+    }))
     for (const el of this.bodyEl.querySelectorAll('[data-mcp-conn]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const res = await this.apiRequest('hq3d.mcpAction', { action: 'connect', botName: el.dataset.mcpBot, name: el.dataset.mcpConn })
         this.toast(res?.detail || 'Connect invoked')
-      })
+      }))
     }
     for (const el of this.bodyEl.querySelectorAll('[data-mcp-rm]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const res = await this.apiRequest('hq3d.mcpAction', { action: 'rm', botName: el.dataset.mcpBot, name: el.dataset.mcpRm })
         this.toast(res?.detail || 'Removed')
         this.loadTabData('mcp')
-      })
+      }))
     }
   }
 
@@ -863,7 +1158,11 @@ export class CommandDrawer {
       <div class="card">
         <div class="card-title">
           <span>SCULTA-PIPE 3D MECHA FORGE (WASM CAD)</span>
-          ${inv ? `<span class="badge ${inv.watertight && inv.nonManifoldEdges === 0 ? 'ok' : 'crit'}">WT=${inv.watertight ? 'ok' : 'err'} NM=${inv.nonManifoldEdges}</span>` : ''}
+          ${this.forgeState.compiling
+            ? '<span class="badge warn">COMPILING...</span>'
+            : inv
+              ? `<span class="badge ${inv.watertight && inv.nonManifoldEdges === 0 ? 'ok' : 'crit'}">WT=${inv.watertight ? 'ok' : 'err'} NM=${inv.nonManifoldEdges}</span>`
+              : ''}
         </div>
         <canvas id="forge-preview"></canvas>
         ${inv ? `
@@ -923,17 +1222,16 @@ export class CommandDrawer {
       this.forgeState.assignId = ''
       this.render()
     })
-    this.bodyEl.querySelector('#btn-forge-compile')?.addEventListener('click', async () => {
-      const code = this.bodyEl.querySelector('#forge-code').value
-      this.forgeState.code = code
-      const out = await this.apiRequest('hq3d.compileSculta', { code, strict: true })
-      this.forgeState.compileResult = out
-      this.render()
-    })
-    this.bodyEl.querySelector('#btn-forge-deploy')?.addEventListener('click', async () => {
+    this.bodyEl.querySelector('#btn-forge-compile')?.addEventListener('click', () => this.safeRun(async () => {
+      this.forgeState.code = this.bodyEl.querySelector('#forge-code').value
+      this.forgeState.compileResult = null
+      await this.compileForgeCurrent()
+    }))
+    this.bodyEl.querySelector('#btn-forge-deploy')?.addEventListener('click', () => this.safeRun(async () => {
       const kind = this.bodyEl.querySelector('#forge-assign-kind').value
       const id = this.bodyEl.querySelector('#forge-assign-id').value
       const code = this.bodyEl.querySelector('#forge-code').value
+      this.forgeState.code = code
       const out = await this.apiRequest('hq3d.compileSculta', {
         code,
         strict: true,
@@ -942,10 +1240,11 @@ export class CommandDrawer {
       })
       this.forgeState.compileResult = out
       this.toast(out?.ok ? `Deployed custom mesh to ${kind}` : out?.error || 'Deploy failed')
+      this.render()
       this.onRefresh()
-    })
+    }))
     for (const el of this.bodyEl.querySelectorAll('[data-export-fmt]')) {
-      el.addEventListener('click', async () => {
+      el.addEventListener('click', () => this.safeRun(async () => {
         const format = el.dataset.exportFmt
         const code = this.bodyEl.querySelector('#forge-code').value
         const out = await this.apiRequest('hq3d.exportSculta', { code, format, strict: true })
@@ -955,7 +1254,7 @@ export class CommandDrawer {
         } else {
           this.toast(out?.error || 'Export failed')
         }
-      })
+      }))
     }
   }
 }

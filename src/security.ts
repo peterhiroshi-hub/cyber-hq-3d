@@ -65,7 +65,7 @@ export function posixSingleQuote(arg: string): string {
   return `'${String(arg).replace(/'/g, `'\\''`)}'`
 }
 
-const SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; replace: (m: string) => string }> = [
+const SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; replace: (...args: string[]) => string }> = [
   {
     name: 'private_key',
     re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -73,7 +73,12 @@ const SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; replace: (m: st
   },
   {
     name: 'aws_key',
-    re: /\bAKIA[0-9A-Z]{16}\b/g,
+    re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+    replace: () => REDACTED
+  },
+  {
+    name: 'google_api_key',
+    re: /\bAIza[0-9A-Za-z_-]{35}\b/g,
     replace: () => REDACTED
   },
   {
@@ -102,24 +107,29 @@ const SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; replace: (m: st
     replace: () => REDACTED
   },
   {
+    name: 'url_credentials',
+    re: /(https?:\/\/[^/\s:@]+:)(?!\*\*\*REDACTED\*\*\*)[^/\s@]+(@)/gi,
+    replace: (_m, prefix, suffix) => `${prefix}${REDACTED}${suffix}`
+  },
+  {
+    name: 'url_query_token',
+    re: /([?&](?:token|api_key|apikey|key|secret|auth)=)(?!\*\*\*REDACTED\*\*\*)[^\s&]+/gi,
+    replace: (_m, prefix) => `${prefix}${REDACTED}`
+  },
+  {
     name: 'bearer_header',
-    re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
-    replace: (m) => {
-      const idx = m.search(/\s+/)
-      return idx >= 0 ? `${m.slice(0, idx + 1)}${REDACTED}` : REDACTED
-    }
+    re: /(Bearer\s+)(?!\*\*\*REDACTED\*\*\*)[A-Za-z0-9._~+/=-]{12,}/gi,
+    replace: (_m, prefix) => `${prefix}${REDACTED}`
+  },
+  {
+    name: 'basic_header',
+    re: /(Basic\s+)(?!\*\*\*REDACTED\*\*\*)[A-Za-z0-9+/=]{12,}/gi,
+    replace: (_m, prefix) => `${prefix}${REDACTED}`
   },
   {
     name: 'env_secret_assignment',
-    re: /((?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PASSWORD|PRIVATE_KEY|NOTION_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*[:=]\s*["']?)(?!\*\*\*REDACTED\*\*\*)[^\s"',;]{8,}/gi,
-    replace: (m) => {
-      const eq = m.search(/[:=]/)
-      if (eq < 0) return REDACTED
-      const prefix = m.slice(0, eq + 1)
-      const rest = m.slice(eq + 1)
-      const lead = rest.match(/^\s*["']?/)?.[0] || ''
-      return `${prefix}${lead}${REDACTED}`
-    }
+    re: /\b((?:[A-Z0-9_]*_)?(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|TOKEN|SECRET|PASSWORD|PASSWD)\s*[:=]\s*["']?)(?!\*\*\*REDACTED\*\*\*)[^\s"',;]{6,}/gi,
+    replace: (_m, prefix) => `${prefix}${REDACTED}`
   }
 ]
 
@@ -153,53 +163,84 @@ export function redactEnvMap(env: Record<string, unknown> | null | undefined): R
   return out
 }
 
-/**
- * Canonical path-jail resolver: guarantees the resolved path lies strictly
- * inside `jailRoot` (resolving symlinks on existing ancestors).
- */
-export async function resolvePathInJail(jailRoot: string, ...relParts: string[]): Promise<string> {
+function assertContained(canonRoot: string, resolved: string): string {
+  if (resolved !== canonRoot && !resolved.startsWith(canonRoot + path.sep)) {
+    throw new Error('Path escapes jail root')
+  }
+  return resolved
+}
+
+async function resolvePathInJailImpl(
+  jailRoot: string,
+  relParts: readonly string[],
+  rejectSymlinks: boolean
+): Promise<string> {
   if (!jailRoot) throw new Error('Empty jail root')
+  const allSegs: string[] = []
   for (const part of relParts) {
-    if (!part || part.includes('\0') || part.includes('\\')) {
+    if (!part || typeof part !== 'string' || part.includes('\0') || part.includes('\\')) {
       throw new Error('Invalid path component')
     }
     const segs = part.split('/')
-    if (segs.some((s) => s === '..' || s === '.')) {
+    if (segs.some((s) => !s || s === '..' || s === '.')) {
       throw new Error('Path traversal rejected')
     }
+    allSegs.push(...segs)
   }
 
-  const realRoot = await fs.realpath(jailRoot)
-  const candidate = path.resolve(realRoot, ...relParts)
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
-    throw new Error('Path escapes jail root')
-  }
-
-  // Walk existing ancestors to ensure no symlink redirects outside jailRoot
-  const relFromRoot = path.relative(realRoot, candidate)
-  const parts = relFromRoot ? relFromRoot.split(path.sep) : []
-  let cur = realRoot
-  for (const seg of parts) {
-    cur = path.join(cur, seg)
+  const canonRoot = await fs.realpath(jailRoot)
+  let canonCur = canonRoot
+  for (let i = 0; i < allSegs.length; i++) {
+    const next = path.join(canonCur, allSegs[i])
+    let lst: Awaited<ReturnType<typeof fs.lstat>>
     try {
-      const lst = await fs.lstat(cur)
-      if (lst.isSymbolicLink()) {
-        const realTarget = await fs.realpath(cur)
-        if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-          throw new Error('Symlink escapes jail root')
-        }
-        cur = realTarget
-      }
+      lst = await fs.lstat(next)
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code
       if (code === 'ENOENT') {
-        // Non-existent tail segments stay lexically inside verified ancestor `cur`
-        break
+        const tail = path.join(canonCur, ...allSegs.slice(i))
+        return assertContained(canonRoot, tail)
       }
       throw err
     }
+
+    if (lst.isSymbolicLink()) {
+      if (rejectSymlinks) {
+        throw new Error('Dangling or escaping symlink rejected')
+      }
+      let realTarget: string
+      try {
+        realTarget = await fs.realpath(next)
+      } catch {
+        throw new Error('Dangling or escaping symlink rejected')
+      }
+      if (realTarget !== canonRoot && !realTarget.startsWith(canonRoot + path.sep)) {
+        throw new Error('Dangling or escaping symlink rejected')
+      }
+      canonCur = realTarget
+    } else {
+      const realNext = await fs.realpath(next)
+      canonCur = assertContained(canonRoot, realNext)
+    }
   }
-  return candidate
+  return assertContained(canonRoot, canonCur)
+}
+
+/**
+ * Canonical path-jail resolver: guarantees the resolved path lies strictly
+ * inside `jailRoot` (resolving symlinks on existing ancestors and rejecting
+ * dangling or escaping symlinks).
+ */
+export async function resolvePathInJail(jailRoot: string, ...relParts: string[]): Promise<string> {
+  return resolvePathInJailImpl(jailRoot, relParts, false)
+}
+
+/**
+ * Write-mode path-jail resolver: rejects any symlink segment along the target
+ * path in addition to canonical root containment.
+ */
+export async function resolveWritePathInJail(jailRoot: string, ...relParts: string[]): Promise<string> {
+  return resolvePathInJailImpl(jailRoot, relParts, true)
 }
 
 export function constantTimeTokenEqual(a: string, b: string): boolean {

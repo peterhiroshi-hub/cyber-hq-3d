@@ -21,7 +21,13 @@ import {
   redactSecrets,
   resolvePathInJail
 } from './security.ts'
-import { attributeWorkerToBot, diffOpsFeed, isWorkerStalled } from './telemetry.ts'
+import {
+  attributeWorkerToBot,
+  buildRexFleetOverview,
+  diffOpsFeed,
+  isWorkerStalled,
+  unwrapOrcaCliEnvelope
+} from './telemetry.ts'
 import { CyberHq3dRuntime } from './worker.ts'
 
 describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
@@ -69,9 +75,11 @@ describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
     assert.equal(pngOut.bytes[0], 0x89)
     assert.equal(pngOut.bytes[1], 0x50) // PNG magic
 
-    // Non-manifold / syntax error must reject cleanly
+    // Non-manifold / syntax error must reject cleanly + 64 KiB export limit
     await assert.rejects(() => kernel.compileScriptToGlb('bad = nonexistent_prim(1,2,3)', { strict: true }))
     await assert.rejects(() => kernel.compileScriptToGlb('   ', { strict: true }))
+    const oversized = 'body = box(1,1,1)\n' + '// '.padEnd(65 * 1024, 'a')
+    await assert.rejects(() => kernel.exportCustomModel(oversized, 'glb', { strict: true }), /64 KiB/)
   })
 })
 
@@ -110,12 +118,43 @@ describe('2. CLI Arg-Array Safety, Input Validators & Path Jails', () => {
     await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET', 'utf8')
     await fs.writeFile(path.join(botsDir, 'unit-01', 'SOUL.md'), '# Unit 01', 'utf8')
     await fs.symlink(path.join(outsideDir, 'secret.txt'), path.join(botsDir, 'unit-01', 'escape.md'))
+    await fs.symlink(path.join(outsideDir, 'nonexistent-target.txt'), path.join(botsDir, 'unit-01', 'dangling.md'))
 
     const okPath = await resolvePathInJail(botsDir, 'unit-01', 'SOUL.md')
     assert.ok(okPath.endsWith(path.join('unit-01', 'SOUL.md')))
 
     await assert.rejects(() => resolvePathInJail(botsDir, '..', 'outside', 'secret.txt'))
     await assert.rejects(() => resolvePathInJail(botsDir, 'unit-01', 'escape.md'))
+    await assert.rejects(() => resolvePathInJail(botsDir, 'unit-01', 'dangling.md'), /Dangling or escaping symlink rejected/)
+
+    await fs.rm(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('rejects pre-jail symlinked skills/ and dangling .bak symlinks without creating outside files', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-prejail-'))
+    const botsDir = path.join(tmpRoot, 'bots')
+    const outsideDir = path.join(tmpRoot, 'outside')
+    await fs.mkdir(path.join(botsDir, 'alpha-bot'), { recursive: true })
+    await fs.mkdir(outsideDir, { recursive: true })
+    await fs.writeFile(path.join(botsDir, 'alpha-bot', 'SOUL.md'), '# Alpha', 'utf8')
+    await fs.symlink(outsideDir, path.join(botsDir, 'alpha-bot', 'skills'))
+    await fs.symlink(path.join(outsideDir, 'pwned-bak.txt'), path.join(botsDir, 'alpha-bot', 'SOUL.md.bak'))
+
+    const svc = new OrcaKernelService({ botsDir, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+
+    const skRes = await svc.actSkill({
+      action: 'createBotSkill',
+      botDir: 'alpha-bot',
+      skillName: 'evil-skill',
+      markdown: '# Evil'
+    })
+    assert.equal(skRes.ok, false)
+    const outsideEntries = await fs.readdir(outsideDir)
+    assert.equal(outsideEntries.length, 0, 'actSkill must not create any directory inside symlinked outsideDir')
+
+    const soulRes = await svc.updateBotSoul('alpha-bot', '# New Alpha')
+    assert.equal(soulRes.ok, false)
+    await assert.rejects(() => fs.access(path.join(outsideDir, 'pwned-bak.txt')))
 
     await fs.rm(tmpRoot, { recursive: true, force: true })
   })
@@ -123,18 +162,37 @@ describe('2. CLI Arg-Array Safety, Input Validators & Path Jails', () => {
 
 describe('3. Secret Redaction & Write Guards', () => {
   it('redacts sensitive tokens in text & MCP env maps and blocks unredacted secret writes', async () => {
+    const rawSecrets = [
+      'ghp_' + '1234567890abcdefghij1234',
+      'ntn_' + '1234567890abcdefghij1234',
+      'AKIA' + 'IOSFODNN7EXAMPLE',
+      'ASIA' + 'IOSFODNN7EXAMPLE',
+      'AIza' + 'SyDaGmWKa4JsXZ-HjGw7ISLn_3nam020269',
+      'eyJhbGciOiJIUzI1NiJ9.payload.sig12345',
+      'BasicAuthPayload123456',
+      'super_secret_value_12345',
+      'urlpass12345',
+      'qtoksecret999'
+    ]
     const sample = [
-      'gh=' + 'ghp_' + '1234567890abcdefghij1234',
-      'ntn=' + 'ntn_' + '1234567890abcdefghij1234',
-      'aws=' + 'AKIA' + 'IOSFODNN7EXAMPLE1',
-      'hdr=Bearer ' + 'eyJhbGciOiJIUzI1NiJ9.payload.sig12345',
-      'API_KEY=' + 'super_secret_value_12345'
+      `gh=${rawSecrets[0]}`,
+      `ntn=${rawSecrets[1]}`,
+      `aws=${rawSecrets[2]}`,
+      `sts=${rawSecrets[3]}`,
+      `goog=${rawSecrets[4]}`,
+      `hdr=Bearer ${rawSecrets[5]}`,
+      `auth=Basic ${rawSecrets[6]}`,
+      `API_KEY=${rawSecrets[7]}`,
+      `url=https://alice:${rawSecrets[8]}@example.com/hook?token=${rawSecrets[9]}&x=1`
     ].join('\n')
 
     assert.equal(containsUnredactedSecret(sample), true)
     const clean = redactSecrets(sample)
     assert.equal(containsUnredactedSecret(clean), false)
     assert.ok(clean.includes(REDACTED))
+    for (const secret of rawSecrets) {
+      assert.equal(clean.includes(secret), false, `raw secret remained unredacted: ${secret}`)
+    }
 
     const envRed = redactEnvMap({ NOTION_TOKEN: 'secret-value-xyz', EMPTY: '' })
     assert.equal(envRed.NOTION_TOKEN, REDACTED)
@@ -201,7 +259,7 @@ describe('4. OrcaKernelService: Bot Files, Memory, Skills, MCP, Wiki, Squads & A
     assert.equal(await fs.readFile(path.join(botA, 'SOUL.md'), 'utf8'), '# Updated Soul\n')
     assert.equal(await fs.readFile(soulUp.backupPath!, 'utf8'), '# Original Soul\n')
 
-    // Memory append + search + forget + daily redaction
+    // Memory append + search + exact-line forget + daily redaction
     const appRes = await svc.actMemory({ action: 'append', botDir: 'alpha-dev', fact: 'Verify watertight GLB' })
     assert.equal(appRes.ok, true)
     const searchRes = await svc.queryMemory({ action: 'search', query: 'watertight' })
@@ -209,8 +267,17 @@ describe('4. OrcaKernelService: Bot Files, Memory, Skills, MCP, Wiki, Squads & A
     assert.equal(searchRes.bots[0].dailyNotes[0].content.includes('verysecretkey12345'), false)
     assert.equal(searchRes.bots[0].dailyNotes[0].content.includes(REDACTED), true)
 
+    // Substring "2026" must NOT delete "- 2026-01-01: Keep tests green"
+    const subForget = await svc.actMemory({ action: 'forget', botDir: 'alpha-dev', fact: '2026' })
+    assert.equal(subForget.ok, true)
+    const memAfterSub = await fs.readFile(path.join(botA, 'MEMORY.md'), 'utf8')
+    assert.ok(memAfterSub.includes('Keep tests green'), 'exact-line forget must not delete substring matches')
+
     const forgetRes = await svc.actMemory({ action: 'forget', botDir: 'alpha-dev', fact: 'Verify watertight GLB' })
     assert.equal(forgetRes.ok, true)
+    const memAfterExact = await fs.readFile(path.join(botA, 'MEMORY.md'), 'utf8')
+    assert.equal(memAfterExact.includes('Verify watertight GLB'), false)
+    assert.ok(memAfterExact.includes('Keep tests green'))
 
     // Skills create & path-jailed read
     const skCreate = await svc.actSkill({ action: 'createBotSkill', botDir: 'alpha-dev', skillName: 'radar-scan', markdown: '# Radar Scan' })
@@ -343,11 +410,24 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
       const snapJson = (await snapRes.json()) as { summary: { defcon: number } }
       assert.ok(snapJson.summary.defcon >= 1)
 
-      // 4. Authenticated GET /api/models/gundam-command.glb -> 200 valid glTF
+      // 4. Authenticated GET /api/models/gundam-command.glb -> 200 valid glTF, unknown model -> 404
       const glbRes = await fetch(`${base}/api/models/gundam-command.glb?color=%2300f0ff&token=${encodeURIComponent(runtime.wallToken)}`)
       assert.equal(glbRes.status, 200)
       const glbBuf = new Uint8Array(await glbRes.arrayBuffer())
       assertValidGlb(glbBuf)
+
+      const unknownGlb = await fetch(`${base}/api/models/unknown-model.glb?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(unknownGlb.status, 404)
+      const missingCustom = await fetch(`${base}/api/models/custom-missing.glb?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(missingCustom.status, 404)
+
+      // 4b. GET / serves panel.html with security headers
+      const htmlRes = await fetch(`${base}/?token=${encodeURIComponent(runtime.wallToken)}`)
+      assert.equal(htmlRes.status, 200)
+      assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY')
+      assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer')
+      assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff')
+      assert.ok(htmlRes.headers.get('content-security-policy')?.includes("default-src 'self'"))
 
       // 5. Public /assets/app/main.mjs -> 200, path traversal blocked
       const assetOk = await fetch(`${base}/assets/app/main.mjs`)
@@ -355,13 +435,24 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
       const assetEscape = await fetch(`${base}/assets/../../package.json`)
       assert.notEqual(assetEscape.status, 200)
 
-      // 6. POST /api/theme without X-HQ-Token or with cross-site Origin -> 403
+      // 6. POST /api/theme without X-HQ-Token, with cross-site Origin, or Sec-Fetch-Site: cross-site -> 403
       const noHdr = await fetch(`${base}/api/theme?token=${encodeURIComponent(runtime.wallToken)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ themeMode: 'eva' })
       })
       assert.equal(noHdr.status, 403)
+
+      const crossSite = await fetch(`${base}/api/theme`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-HQ-Token': runtime.wallToken,
+          'Sec-Fetch-Site': 'cross-site'
+        },
+        body: JSON.stringify({ themeMode: 'eva' })
+      })
+      assert.equal(crossSite.status, 403)
 
       const evilOrigin = await fetch(`${base}/api/theme?token=${encodeURIComponent(runtime.wallToken)}`, {
         method: 'POST',
@@ -375,7 +466,7 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
       assert.equal(evilOrigin.status, 403)
 
       // 7. Valid loopback mutation -> 200
-      const okPost = await fetch(`${base}/api/theme?token=${encodeURIComponent(runtime.wallToken)}`, {
+      const okPost = await fetch(`${base}/api/theme`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -390,6 +481,37 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
       assert.equal(postJson.ok, true)
       assert.equal(postJson.themeMode, 'eva')
 
+      // 8. saveVideo extension jail & stopWorker strict confirm === true & invalid assignTarget
+      const badVid = (await runtime.handleRpc('hq3d.saveVideo', {
+        base64: Buffer.from('echo pwned').toString('base64'),
+        filename: '../../evil.sh'
+      })) as { saved: boolean; error?: string }
+      assert.equal(badVid.saved, false)
+
+      const dotVid = (await runtime.handleRpc('hq3d.saveVideo', {
+        base64: Buffer.from('echo pwned').toString('base64'),
+        filename: '.bashrc'
+      })) as { saved: boolean; error?: string }
+      assert.equal(dotVid.saved, false)
+
+      const stopStr = (await runtime.handleRpc('hq3d.stopWorker', {
+        dispatchId: 'ctx_1234',
+        confirm: 'false'
+      })) as { ok: boolean }
+      assert.equal(stopStr.ok, false)
+
+      const badAssign = (await runtime.handleRpc('hq3d.compileSculta', {
+        code: 'b = box(1,1,1) | mat("m", color=(0.5,0.5,0.5))',
+        assignTarget: { kind: 'bot', id: 'nonexistent-bot' }
+      })) as { ok: boolean; error?: string }
+      assert.equal(badAssign.ok, false)
+
+      const bpSrc = (await runtime.handleRpc('hq3d.getBlueprintSource', {
+        blueprintId: 'nerv-magi-core'
+      })) as { ok: boolean; code?: string }
+      assert.equal(bpSrc.ok, true)
+      assert.ok(bpSrc.code?.includes('magi_triad'))
+
       // Direct unit check on isTrustedLoopbackMutation
       const fakeReq = {
         socket: { remoteAddress: '10.0.0.5' },
@@ -400,5 +522,108 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
       await runtime.dispose()
       await fs.rm(tmpBots, { recursive: true, force: true })
     }
+  })
+
+  it('unwraps Orca CLI .result envelope, classifies Bots with members:[] as Bots, and enforces CLI flag/validation safety', async () => {
+    // 1. Envelope unwrapping
+    assert.deepEqual(unwrapOrcaCliEnvelope({ id: '1', ok: true, result: { bots: [{ name: 'a' }] } }), {
+      bots: [{ name: 'a' }]
+    })
+    assert.deepEqual(unwrapOrcaCliEnvelope({ bots: [{ name: 'b' }] }), { bots: [{ name: 'b' }] })
+
+    // 2. Bot with members: [] must be Bot (not Group); group-* must be Group
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-botcls-'))
+    await fs.mkdir(path.join(tmpBots, 'real-bot'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'teammate-bot'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'group-ops'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmpBots, 'real-bot', 'bot.json'),
+      JSON.stringify({ id: 'bot-real', name: 'real-bot', members: [] })
+    )
+    await fs.writeFile(
+      path.join(tmpBots, 'teammate-bot', 'bot.json'),
+      JSON.stringify({ id: 'bot-tm', name: 'teammate-bot', members: [{ id: 'human-1' }] })
+    )
+    await fs.writeFile(
+      path.join(tmpBots, 'group-ops', 'bot.json'),
+      JSON.stringify({ id: 'grp-ops', name: 'Ops Group', members: ['real-bot'] })
+    )
+
+    const recordedCalls: Array<{ file: string; args: readonly string[] }> = []
+    const svc = new OrcaKernelService({
+      botsDir: tmpBots,
+      globalSkillsDirs: [],
+      mcpConfigPaths: [],
+      orcaBin: '/usr/local/bin/orca',
+      rexBin: '/usr/local/bin/rex',
+      wikiBin: '/usr/local/bin/llm-wiki',
+      execFn: async (file, args) => {
+        recordedCalls.push({ file, args })
+        if (file === '/usr/local/bin/orca' && args[0] === 'mcp') {
+          return { stdout: '{"id":"req-1","ok":true,"result":{"servers":[{"name":"env-mcp"}]}}', stderr: '' }
+        }
+        return { stdout: '{"results":[]}', stderr: '' }
+      }
+    })
+
+    const { bots, groups } = await svc.discoverLocalBotsAndGroups()
+    assert.equal(bots.length, 2)
+    assert.ok(bots.some((b) => b.name === 'real-bot'))
+    assert.ok(bots.some((b) => b.name === 'teammate-bot'))
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].name, 'Ops Group')
+
+    const unwrappedMcp = (await svc.runOrcaJson(['mcp', 'list', '--json'])) as { servers?: Array<{ name: string }> }
+    assert.equal(unwrappedMcp?.servers?.[0]?.name, 'env-mcp')
+
+    // 3. CLI flag injection & fail-closed checks
+    const badCwd = await svc.handleRexAction({ action: 'launchTerm', cwd: '/tmp/ok;rm -rf /' }, {})
+    assert.equal(badCwd.ok, false)
+
+    const badDec = await svc.handleRexAction(
+      { action: 'sendDecision', blockId: 'blk_1', decision: 'custom', text: '   ' },
+      {}
+    )
+    assert.equal(badDec.ok, false)
+
+    const badAgent = await svc.proposeNewBot({ name: 'good-bot', purpose: 'Test', agent: '--evil-flag' })
+    assert.equal(badAgent.ok, false)
+
+    await svc.queryWiki({ action: 'search', query: '--inject' }, 'hub-1')
+    const wikiCall = recordedCalls.find((c) => c.file === '/usr/local/bin/llm-wiki' && c.args[0] === 'search')
+    assert.ok(wikiCall)
+    assert.ok(wikiCall.args.includes('--'), 'llm-wiki search must separate positional query with --')
+
+    await svc.handleRexAction({ action: 'sendDecision', blockId: 'blk_1', decision: 'approve' }, {})
+    const rexCall = recordedCalls.find((c) => c.file === '/usr/local/bin/rex' && c.args.includes('send'))
+    assert.ok(rexCall)
+    assert.ok(rexCall.args.includes('--'), 'rex send must separate text with --')
+
+    // 4. Rex tokenSavingsPct is null with 0 captures, computed truthfully with captures
+    const noCapOverview = buildRexFleetOverview('on', [{
+      id: 'local', label: 'local', role: 'Local', endpoint: '127.0.0.1', online: true,
+      isControlPlane: true, activeWorkers: 0, totalWorkspaces: 0, specs: '', metrics: null,
+      rex: {
+        available: true, sessionCount: 1, blockCount: 1, latencyMs: 12,
+        restoreTrustedCount: 1, restoreTotalCount: 1, restorePct: 100,
+        oscCounts: { working: 0, blocked: 0, done: 0, error: 0 },
+        blocks: [{ blockId: 'b1', sessionId: 's1', label: 'sh' }]
+      }
+    }], null)
+    assert.equal(noCapOverview?.tokenSavingsPct, null)
+
+    const capOverview = buildRexFleetOverview('on', [{
+      id: 'local', label: 'local', role: 'Local', endpoint: '127.0.0.1', online: true,
+      isControlPlane: true, activeWorkers: 0, totalWorkspaces: 0, specs: '', metrics: null,
+      rex: {
+        available: true, sessionCount: 1, blockCount: 1, latencyMs: 12,
+        restoreTrustedCount: 1, restoreTotalCount: 1, restorePct: 100,
+        oscCounts: { working: 0, blocked: 0, done: 0, error: 0 },
+        blocks: [{ blockId: 'b1', sessionId: 's1', label: 'sh', rawBytes: 1000, tailBytes: 250 }]
+      }
+    }], null)
+    assert.equal(capOverview?.tokenSavingsPct, 75)
+
+    await fs.rm(tmpBots, { recursive: true, force: true })
   })
 })

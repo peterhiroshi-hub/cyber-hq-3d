@@ -40,7 +40,7 @@
           "viewBox": "0 0 24 24",
           "mode": "stroke"
         },
-        "entry": "src/panel.html",
+        "entry": "panel.html",
         "ui": "html"
       }
     ],
@@ -116,7 +116,8 @@
         "title": "LLM Wiki Hub ID",
         "description": "Notion LLM Wiki Hub or Space UUID queried by the 3D Knowledge Orbit and Wiki drawer.",
         "type": "string",
-        "default": "42f84fec-0de0-8181-a385-f5016ffc4af3"
+        "default": "",
+        "placeholder": "Notion Hub UUID (auto-detected from MEMORY.md or env if blank)"
       },
       {
         "key": "defaultThemeMode",

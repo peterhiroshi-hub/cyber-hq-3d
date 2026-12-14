@@ -4,43 +4,60 @@ import { GLTFLoader } from '../vendor/three/GLTFLoader.js'
 
 const DOCTRINES = {
   hybrid: {
-    bg: 0x03060d,
-    fog: 0x040914,
+    bg: 0x030711,
+    fog: 0x040b18,
     gridA: 0x00f0ff,
-    gridB: 0xff7b00,
+    gridB: 0xff8c00,
+    ambientColor: 0x88bbee,
+    ambientIntensity: 0.78,
     keyColor: 0xe6f7ff,
+    keyIntensity: 2.25,
     rimA: 0x00f0ff,
+    rimAIntensity: 28,
     rimB: 0x9d4edd,
+    rimBIntensity: 24,
     atField: 0xff9900
   },
   gundam: {
-    bg: 0x040a18,
-    fog: 0x050e20,
+    bg: 0x061226,
+    fog: 0x081a34,
     gridA: 0x38bdf8,
     gridB: 0x00ff9d,
+    ambientColor: 0xaad8ff,
+    ambientIntensity: 0.95,
     keyColor: 0xffffff,
+    keyIntensity: 2.55,
     rimA: 0x38bdf8,
+    rimAIntensity: 32,
     rimB: 0xfbbf24,
+    rimBIntensity: 28,
     atField: 0x00ff9d
   },
   eva: {
-    bg: 0x0b0409,
-    fog: 0x12060c,
-    gridA: 0xff7b00,
+    bg: 0x13040b,
+    fog: 0x1c0710,
+    gridA: 0xff6b00,
     gridB: 0xa3ff12,
-    keyColor: 0xffe8d6,
-    rimA: 0xff7b00,
-    rimB: 0xff2a5f,
-    atField: 0xff4500
+    ambientColor: 0xffb399,
+    ambientIntensity: 0.72,
+    keyColor: 0xffe4cc,
+    keyIntensity: 2.35,
+    rimA: 0xff5500,
+    rimAIntensity: 34,
+    rimB: 0xff1e56,
+    rimBIntensity: 30,
+    atField: 0xff3b00
   }
 }
 
 const CAMERA_PRESETS = {
-  overview: { pos: [0, 26, 44], target: [0, 2, 0] },
-  hangar: { pos: [0, 11, 23], target: [0, 1.5, 0] },
-  hosts: { pos: [0, 18, 38], target: [0, 2, 0] },
-  orbit: { pos: [0, 22, 30], target: [0, 8, 0] }
+  overview: { pos: [0, 28, 46], target: [0, 2.5, 0] },
+  hangar: { pos: [0, 12, 24], target: [0, 1.5, 0] },
+  hosts: { pos: [0, 20, 42], target: [0, 2.0, 0] },
+  orbit: { pos: [0, 24, 34], target: [0, 10.5, 0] }
 }
+
+const TEX_KEYS = ['map', 'emissiveMap', 'roughnessMap', 'metalnessMap', 'normalMap', 'aoMap', 'alphaMap', 'envMap']
 
 function decodeBase64ToArrayBuffer(b64) {
   const bin = atob(b64)
@@ -64,6 +81,35 @@ function stateColorHex(state) {
   }
 }
 
+function disposeMaterialAndTextures(mat, protectedAssets) {
+  if (!mat || protectedAssets?.has(mat)) return
+  for (const tk of TEX_KEYS) {
+    const tex = mat[tk]
+    if (tex && !protectedAssets?.has(tex) && typeof tex.dispose === 'function') {
+      tex.dispose()
+    }
+  }
+  if (typeof mat.dispose === 'function') {
+    mat.dispose()
+  }
+}
+
+export function disposeObject3D(root, protectedAssets = null) {
+  if (!root) return
+  root.traverse((obj) => {
+    if (obj.geometry && !protectedAssets?.has(obj.geometry) && typeof obj.geometry.dispose === 'function') {
+      obj.geometry.dispose()
+    }
+    if (obj.material) {
+      if (Array.isArray(obj.material)) {
+        for (const m of obj.material) disposeMaterialAndTextures(m, protectedAssets)
+      } else {
+        disposeMaterialAndTextures(obj.material, protectedAssets)
+      }
+    }
+  })
+}
+
 export class Scene3D {
   constructor(canvas, labelsEl, apiRequest, callbacks = {}) {
     this.canvas = canvas
@@ -71,12 +117,15 @@ export class Scene3D {
     this.apiRequest = apiRequest
     this.onSelect = callbacks.onSelect || (() => {})
     this.onWebGlError = callbacks.onWebGlError || (() => {})
+    this.onWebGlRestored = callbacks.onWebGlRestored || (() => {})
 
     this.gltfLoader = new GLTFLoader()
     this.modelCache = new Map()
     this.pendingLoads = new Map()
     this.pickables = []
     this.labelEntries = []
+    this.hostGaugeBars = new Map()
+    this.hostLabelEntries = new Map()
     this.animatedBots = []
     this.animatedOrbitals = []
     this.conduitPulses = []
@@ -88,6 +137,7 @@ export class Scene3D {
     this.themeMode = 'hybrid'
     this.lastRenderSig = ''
     this.disposed = false
+    this.contextLost = false
 
     try {
       this.renderer = new THREE.WebGLRenderer({
@@ -103,18 +153,18 @@ export class Scene3D {
 
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.18
+    this.renderer.toneMappingExposure = 1.2
     this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    this.renderer.shadowMap.type = THREE.PCFShadowMap
 
     this.scene = new THREE.Scene()
-    this.camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.2, 260)
+    this.camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.2, 300)
     this.camera.position.set(...CAMERA_PRESETS.overview.pos)
 
     this.controls = new OrbitControls(this.camera, this.canvas)
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.07
-    this.controls.maxDistance = 95
+    this.controls.maxDistance = 120
     this.controls.minDistance = 6
     this.controls.maxPolarAngle = Math.PI * 0.48
     this.controls.target.set(...CAMERA_PRESETS.overview.target)
@@ -141,29 +191,71 @@ export class Scene3D {
 
     this._onPointerMove = (e) => this.updatePointer(e)
     this._onClick = (e) => this.handlePointerClick(e)
+    this._onContextLost = (e) => {
+      e.preventDefault()
+      this.contextLost = true
+      this.onWebGlError(e)
+    }
+    this._onContextRestored = () => {
+      this.contextLost = false
+      this.onWebGlRestored()
+      this.handleResize()
+    }
     this.canvas.addEventListener('pointermove', this._onPointerMove)
     this.canvas.addEventListener('click', this._onClick)
+    this.canvas.addEventListener('webglcontextlost', this._onContextLost)
+    this.canvas.addEventListener('webglcontextrestored', this._onContextRestored)
 
-    this.clock = new THREE.Clock()
+    this.timer = new THREE.Timer()
+    this.timer.connect(document)
     this.animate()
   }
 
+  collectProtectedCacheAssets() {
+    const set = new Set()
+    for (const root of this.modelCache.values()) {
+      root.traverse((obj) => {
+        if (obj.geometry) set.add(obj.geometry)
+        if (obj.material) {
+          if (Array.isArray(obj.material)) {
+            for (const m of obj.material) {
+              set.add(m)
+              for (const tk of TEX_KEYS) if (m[tk]) set.add(m[tk])
+            }
+          } else {
+            set.add(obj.material)
+            for (const tk of TEX_KEYS) if (obj.material[tk]) set.add(obj.material[tk])
+          }
+        }
+      })
+    }
+    return set
+  }
+
   setupEnvironment() {
-    this.ambientLight = new THREE.AmbientLight(0x88bbee, 0.75)
+    this.ambientLight = new THREE.AmbientLight(0x88bbee, 0.78)
     this.scene.add(this.ambientLight)
 
-    this.keyLight = new THREE.DirectionalLight(0xe6f7ff, 2.2)
-    this.keyLight.position.set(20, 36, 22)
+    this.keyLight = new THREE.DirectionalLight(0xe6f7ff, 2.25)
+    this.keyLight.position.set(22, 40, 24)
     this.keyLight.castShadow = true
     this.keyLight.shadow.mapSize.set(1024, 1024)
+    this.keyLight.shadow.camera.left = -42
+    this.keyLight.shadow.camera.right = 42
+    this.keyLight.shadow.camera.top = 42
+    this.keyLight.shadow.camera.bottom = -42
+    this.keyLight.shadow.camera.near = 1
+    this.keyLight.shadow.camera.far = 120
+    this.keyLight.shadow.bias = -0.0005
+    this.keyLight.shadow.camera.updateProjectionMatrix()
     this.scene.add(this.keyLight)
 
-    this.rimLightA = new THREE.PointLight(0x00f0ff, 26, 70, 1.4)
-    this.rimLightA.position.set(-18, 12, -16)
+    this.rimLightA = new THREE.PointLight(0x00f0ff, 28, 85, 1.35)
+    this.rimLightA.position.set(-20, 14, -18)
     this.scene.add(this.rimLightA)
 
-    this.rimLightB = new THREE.PointLight(0x9d4edd, 24, 70, 1.4)
-    this.rimLightB.position.set(18, 10, 16)
+    this.rimLightB = new THREE.PointLight(0x9d4edd, 24, 85, 1.35)
+    this.rimLightB.position.set(20, 12, 18)
     this.scene.add(this.rimLightB)
   }
 
@@ -171,7 +263,9 @@ export class Scene3D {
     this.gridUniforms = {
       uTime: { value: 0 },
       uColorA: { value: new THREE.Color(0x00f0ff) },
-      uColorB: { value: new THREE.Color(0xff7b00) }
+      uColorB: { value: new THREE.Color(0xff8c00) },
+      uBotRadius: { value: 14.0 },
+      uHostRadius: { value: 26.0 }
     }
     const floorMat = new THREE.ShaderMaterial({
       uniforms: this.gridUniforms,
@@ -189,33 +283,35 @@ export class Scene3D {
         uniform float uTime;
         uniform vec3 uColorA;
         uniform vec3 uColorB;
+        uniform float uBotRadius;
+        uniform float uHostRadius;
         varying vec3 vWorld;
         void main() {
           float dist = length(vWorld.xz);
-          float ring14 = smoothstep(0.18, 0.0, abs(dist - 14.0));
-          float ring26 = smoothstep(0.22, 0.0, abs(dist - 26.0));
-          float ring6 = smoothstep(0.16, 0.0, abs(dist - 6.0));
+          float ringBot = smoothstep(0.20, 0.0, abs(dist - uBotRadius));
+          float ringHost = smoothstep(0.24, 0.0, abs(dist - uHostRadius));
+          float ringCore = smoothstep(0.18, 0.0, abs(dist - 5.2));
           vec2 g = abs(fract(vWorld.xz * 0.35 - 0.5) - 0.5) / fwidth(vWorld.xz * 0.35);
           float line = 1.0 - min(min(g.x, g.y), 1.0);
-          float pulse = 0.55 + 0.45 * sin(dist * 0.4 - uTime * 1.8);
-          float fade = smoothstep(46.0, 8.0, dist);
-          vec3 col = mix(uColorA, uColorB, clamp(dist / 32.0, 0.0, 1.0));
-          float alpha = (line * 0.22 + (ring14 + ring26 + ring6) * 0.55 * pulse) * fade;
-          gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.85));
+          float pulse = 0.58 + 0.42 * sin(dist * 0.38 - uTime * 1.8);
+          float fade = smoothstep(68.0, 10.0, dist);
+          vec3 col = mix(uColorA, uColorB, clamp(dist / max(28.0, uHostRadius + 4.0), 0.0, 1.0));
+          float alpha = (line * 0.22 + (ringBot + ringHost + ringCore) * 0.58 * pulse) * fade;
+          gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.88));
         }
       `
     })
-    const floor = new THREE.Mesh(new THREE.CircleGeometry(46, 72), floorMat)
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(68, 84), floorMat)
     floor.rotation.x = -Math.PI / 2
     floor.position.y = -0.02
     this.scene.add(floor)
   }
 
   buildStarfield() {
-    const count = 600
+    const count = 650
     const pos = new Float32Array(count * 3)
     for (let i = 0; i < count; i++) {
-      const r = 42 + Math.random() * 68
+      const r = 46 + Math.random() * 72
       const theta = Math.random() * Math.PI * 2
       const phi = Math.acos(2 * Math.random() - 1)
       pos[i * 3] = r * Math.sin(phi) * Math.cos(theta)
@@ -224,37 +320,67 @@ export class Scene3D {
     }
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-    this.starMat = new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.26, transparent: true, opacity: 0.75 })
+    this.starMat = new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.28, transparent: true, opacity: 0.78 })
     this.scene.add(new THREE.Points(geo, this.starMat))
   }
 
   buildCoreStation() {
     this.coreAnchor = new THREE.Group()
-    this.coreAnchor.userData.pick = { kind: 'core', id: 'magi-core', label: 'NERV MAGI CORE' }
+    this.coreAnchor.userData.pick = {
+      kind: 'core',
+      id: 'magi-core',
+      label: 'NERV MAGI CORE',
+      worldPos: new THREE.Vector3(0, 2.2, 0)
+    }
     this.coreGroup.add(this.coreAnchor)
 
-    // Load Sculta MAGI Core + Ramiel Octahedron
-    this.attachGlbModel(this.coreAnchor, { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00', scale: 1.45, y: 0 })
+    // Luminous stepped octagonal command dais under MAGI Core
+    const daisBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(4.6, 5.1, 0.34, 8),
+      new THREE.MeshStandardMaterial({ color: 0x0b1526, metalness: 0.82, roughness: 0.26 })
+    )
+    daisBase.position.y = 0.17
+    daisBase.receiveShadow = true
+    this.coreAnchor.add(daisBase)
+
+    this.daisTrimMat = new THREE.MeshStandardMaterial({
+      color: 0xff8c00,
+      emissive: 0xff8c00,
+      emissiveIntensity: 1.5,
+      metalness: 0.5,
+      roughness: 0.2
+    })
+    const daisRim = new THREE.Mesh(new THREE.TorusGeometry(4.75, 0.065, 8, 8), this.daisTrimMat)
+    daisRim.rotation.x = Math.PI / 2
+    daisRim.rotation.z = Math.PI / 8
+    daisRim.position.y = 0.35
+    this.coreAnchor.add(daisRim)
+
+    // Scaled & elevated NERV Central Dogma + MAGI Triad
+    this.attachGlbModel(this.coreAnchor, { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00', scale: 1.75, y: 0.28 })
+
+    // Hovering Ramiel Octahedron cleanly above MAGI Triad at Y = 6.2
+    this.ramielBaseY = 6.2
     this.ramielHolder = new THREE.Group()
-    this.ramielHolder.position.set(0, 4.2, 0)
-    this.attachGlbModel(this.ramielHolder, { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff', scale: 1.05, y: 0 })
+    this.ramielHolder.position.set(0, this.ramielBaseY, 0)
+    this.attachGlbModel(this.ramielHolder, { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff', scale: 1.15, y: 0 })
     this.coreAnchor.add(this.ramielHolder)
 
-    const psychoGeo = new THREE.TorusGeometry(4.2, 0.06, 12, 64)
+    const psychoGeo = new THREE.TorusGeometry(5.3, 0.065, 12, 64)
     this.psychoMat = new THREE.MeshStandardMaterial({
       color: 0x00f0ff,
       emissive: 0x00f0ff,
-      emissiveIntensity: 1.4,
+      emissiveIntensity: 1.45,
       roughness: 0.2,
       metalness: 0.8
     })
     this.psychoRing = new THREE.Mesh(psychoGeo, this.psychoMat)
     this.psychoRing.rotation.x = Math.PI / 2
-    this.psychoRing.position.y = 0.4
+    this.psychoRing.position.y = 0.48
     this.coreGroup.add(this.psychoRing)
 
     // AT-Field hexagonal containment barrier (visible when Needs You > 0)
-    const atGeo = new THREE.IcosahedronGeometry(7.2, 1)
+    const atGeo = new THREE.IcosahedronGeometry(7.8, 1)
     this.atFieldMat = new THREE.MeshBasicMaterial({
       color: 0xff9900,
       wireframe: true,
@@ -262,7 +388,7 @@ export class Scene3D {
       opacity: 0.0
     })
     this.atFieldMesh = new THREE.Mesh(atGeo, this.atFieldMat)
-    this.atFieldMesh.position.y = 2.8
+    this.atFieldMesh.position.y = 3.6
     this.coreGroup.add(this.atFieldMesh)
   }
 
@@ -271,14 +397,23 @@ export class Scene3D {
     const d = DOCTRINES[this.themeMode]
     if (!this.scene) return
     this.scene.background = new THREE.Color(d.bg)
-    this.scene.fog = new THREE.FogExp2(d.fog, 0.011)
+    this.scene.fog = new THREE.FogExp2(d.fog, 0.0095)
+    this.ambientLight.color.setHex(d.ambientColor)
+    this.ambientLight.intensity = d.ambientIntensity
     this.keyLight.color.setHex(d.keyColor)
+    this.keyLight.intensity = d.keyIntensity
     this.rimLightA.color.setHex(d.rimA)
+    this.rimLightA.intensity = d.rimAIntensity
     this.rimLightB.color.setHex(d.rimB)
+    this.rimLightB.intensity = d.rimBIntensity
     this.gridUniforms.uColorA.value.setHex(d.gridA)
     this.gridUniforms.uColorB.value.setHex(d.gridB)
     this.psychoMat.color.setHex(d.gridA)
     this.psychoMat.emissive.setHex(d.gridA)
+    if (this.daisTrimMat) {
+      this.daisTrimMat.color.setHex(d.gridB)
+      this.daisTrimMat.emissive.setHex(d.gridB)
+    }
     this.atFieldMat.color.setHex(d.atField)
     this.starMat.color.setHex(d.gridA)
   }
@@ -304,10 +439,12 @@ export class Scene3D {
       return
     }
     const tp = this.selected.worldPos.clone()
-    const offset = tp.clone().normalize().multiplyScalar(11)
-    offset.y = 6.5
+    const horiz = new THREE.Vector3(tp.x, 0, tp.z)
+    if (horiz.lengthSq() < 0.01) horiz.set(0, 0, 1)
+    horiz.normalize().multiplyScalar(11)
+    horiz.y = 6.5
     this.flyTarget = {
-      pos: tp.clone().add(offset),
+      pos: tp.clone().add(horiz),
       target: tp.clone().add(new THREE.Vector3(0, 1.4, 0))
     }
   }
@@ -339,7 +476,6 @@ export class Scene3D {
         this.modelCache.set(key, root)
         return root
       } catch {
-        // Clean geometric fallback if a compile fails
         const fb = new THREE.Group()
         const mat = new THREE.MeshStandardMaterial({
           color: spec.colorHex || '#00f0ff',
@@ -376,23 +512,49 @@ export class Scene3D {
     const hasNeedsYou = (snap.summary?.needsYouCount || 0) > 0
     this.atFieldMat.opacity = hasNeedsYou ? 0.22 : 0.0
 
+    // Structural signature ONLY: excludes continuously varying cpuPct/ramPct/diskPct/gpu.utilPct
     const sig = JSON.stringify({
       t: snap.themeMode,
-      s: snap.squads.map((q) => [q.id, q.colorHex, q.blueprintId, q.customModelKey, q.botIds]),
-      b: snap.bots.map((b) => [b.id, b.state, b.blueprintId, b.customModelKey, b.needsYouCount]),
-      h: snap.hosts.map((h) => [h.id, h.online, h.metrics?.cpuPct, h.metrics?.ramPct, h.metrics?.diskPct, h.metrics?.gpu?.utilPct, h.rex?.sessionCount]),
-      w: snap.workers.map((w) => [w.id, w.host, w.bot, w.state, w.stalled]),
+      s: (snap.squads || []).map((q) => [q.id, q.colorHex, q.blueprintId, q.customModelKey, q.botIds]),
+      b: (snap.bots || []).map((b) => [b.id, b.state, b.blueprintId, b.customModelKey, b.needsYouCount, b.squadId]),
+      h: (snap.hosts || []).map((h) => [h.id, h.online, h.activeWorkers, Boolean(h.rex?.available), h.rex?.oscCounts?.blocked ?? 0]),
+      w: (snap.workers || []).map((w) => [w.id, w.host, w.bot, w.state, w.stalled]),
       k: snap.knowledgeOrbit
     })
-    if (sig === this.lastRenderSig) return
+    if (sig === this.lastRenderSig) {
+      this.updateMetricsInPlace(snap)
+      return
+    }
     this.lastRenderSig = sig
-
     this.rebuildDynamicRings(snap)
   }
 
+  updateMetricsInPlace(snap) {
+    for (const host of snap.hosts || []) {
+      const m = host.metrics
+      const bars = this.hostGaugeBars.get(host.id)
+      if (bars) {
+        const vramPct = m?.gpu?.vramTotalMiB ? Math.round((m.gpu.vramUsedMiB / m.gpu.vramTotalMiB) * 100) : 0
+        const pcts = [m?.cpuPct ?? 0, m?.ramPct ?? 0, m?.diskPct ?? 0, m?.gpu?.utilPct ?? 0, vramPct]
+        bars.forEach((barMesh, idx) => {
+          const h = Math.max(0.2, (Math.min(100, pcts[idx] ?? 0) / 100) * 3.4)
+          barMesh.scale.y = h
+          barMesh.position.y = h / 2 + 1.4
+        })
+      }
+      const lbl = this.hostLabelEntries.get(host.id)
+      if (lbl) {
+        lbl.text = `${host.label} · ${host.online ? `CPU ${m?.cpuPct ?? 0}%` : 'OFFLINE'} · W:${host.activeWorkers}`
+      }
+    }
+  }
+
   clearGroup(group) {
+    const protectedAssets = this.collectProtectedCacheAssets()
     while (group.children.length > 0) {
-      group.remove(group.children[0])
+      const child = group.children[0]
+      disposeObject3D(child, protectedAssets)
+      group.remove(child)
     }
   }
 
@@ -403,22 +565,64 @@ export class Scene3D {
     this.clearGroup(this.orbitGroup)
     this.pickables = [this.coreAnchor]
     this.labelEntries = []
+    this.hostGaugeBars.clear()
+    this.hostLabelEntries.clear()
     this.animatedBots = []
     this.animatedOrbitals = []
     this.conduitPulses = []
 
-    const squadById = new Map(snap.squads.map((s) => [s.id, s]))
+    const squads = snap.squads || []
+    const squadById = new Map(squads.map((s) => [s.id, s]))
     const botPosMap = new Map()
     const workerPosMap = new Map()
 
-    // 1. Inner Ring (R = 14): Bot Mechas & Squad Catapults
+    // Group Bots into distinct Squad sectors and scale dynamic radii cleanly
     const bots = snap.bots || []
-    const totalBots = Math.max(1, bots.length)
-    bots.forEach((bot, idx) => {
+    const orderedBots = []
+    const seenBotIds = new Set()
+    for (const sq of squads) {
+      for (const b of bots) {
+        if (b.squadId === sq.id && !seenBotIds.has(b.id)) {
+          orderedBots.push(b)
+          seenBotIds.add(b.id)
+        }
+      }
+    }
+    for (const b of bots) {
+      if (!seenBotIds.has(b.id)) {
+        orderedBots.push(b)
+        seenBotIds.add(b.id)
+      }
+    }
+
+    const botRadius = Math.max(14, (orderedBots.length * 4.4) / (2 * Math.PI))
+    const hostRadius = Math.max(26, botRadius + 12)
+    this.gridUniforms.uBotRadius.value = botRadius
+    this.gridUniforms.uHostRadius.value = hostRadius
+
+    // Squad sector floor arcs
+    const totalBots = Math.max(1, orderedBots.length)
+    let cursorIdx = 0
+    for (const sq of squads) {
+      const sqCount = orderedBots.filter((b) => b.squadId === sq.id).length
+      if (sqCount <= 0) continue
+      const startA = (cursorIdx / totalBots) * Math.PI * 2 - Math.PI / 2 - 0.08
+      const sweepA = (sqCount / totalBots) * Math.PI * 2
+      const arc = new THREE.Mesh(
+        new THREE.RingGeometry(botRadius - 2.3, botRadius - 2.0, Math.max(8, sqCount * 6), 1, startA, Math.max(0.12, sweepA - 0.06)),
+        new THREE.MeshBasicMaterial({ color: sq.colorHex || '#00f0ff', side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+      )
+      arc.rotation.x = Math.PI / 2
+      arc.position.y = 0.03
+      this.hangarGroup.add(arc)
+      cursorIdx += sqCount
+    }
+
+    // 1. Inner Ring (dynamic botRadius): Bot Mechas & Squad Catapults
+    orderedBots.forEach((bot, idx) => {
       const angle = (idx / totalBots) * Math.PI * 2 - Math.PI / 2
-      const r = 14
-      const x = Math.cos(angle) * r
-      const z = Math.sin(angle) * r
+      const x = Math.cos(angle) * botRadius
+      const z = Math.sin(angle) * botRadius
       const squad = squadById.get(bot.squadId)
       const colorHex = squad?.colorHex || '#00f0ff'
 
@@ -430,7 +634,6 @@ export class Scene3D {
       this.pickables.push(unit)
       botPosMap.set(bot.name, new THREE.Vector3(x, 1.6, z))
 
-      // Hexagonal catapult pad
       const pad = new THREE.Mesh(
         new THREE.CylinderGeometry(1.75, 1.95, 0.24, 6),
         new THREE.MeshStandardMaterial({ color: 0x101a2d, metalness: 0.78, roughness: 0.3 })
@@ -446,7 +649,6 @@ export class Scene3D {
       trimRing.position.y = 0.25
       unit.add(trimRing)
 
-      // Mecha holder (bobs when working)
       const mechaHolder = new THREE.Group()
       mechaHolder.position.y = 0.24
       unit.add(mechaHolder)
@@ -458,7 +660,6 @@ export class Scene3D {
         y: 0
       })
 
-      // Working thruster glow + status ring
       if (bot.state === 'working') {
         const exhaust = new THREE.Mesh(
           new THREE.ConeGeometry(0.28, 0.9, 12),
@@ -480,22 +681,24 @@ export class Scene3D {
         unit.add(alertRing)
       }
 
+      const priority = bot.needsYouCount > 0 ? 90 : bot.state === 'working' ? 70 : 20
       this.labelEntries.push({
         worldPos: new THREE.Vector3(x, 3.3, z),
         text: `${bot.shortName} · ${bot.state.toUpperCase()}${bot.needsYouCount > 0 ? ` [${bot.needsYouCount}!]` : ''}`,
         cls: bot.needsYouCount > 0 ? 'alert' : bot.state === 'working' ? 'working' : '',
+        priority,
+        alwaysShow: bot.needsYouCount > 0,
         pick: unit.userData.pick
       })
     })
 
-    // 2. Outer Ring (R = 26): Compute Host Carriers + 5 Metric Columns + Worker Pods
+    // 2. Outer Ring (dynamic hostRadius): Compute Host Carriers + 5 Metric Columns + Worker Pods
     const hosts = snap.hosts || []
     const totalHosts = Math.max(1, hosts.length)
     hosts.forEach((host, hIdx) => {
       const angle = (hIdx / totalHosts) * Math.PI * 2 + 0.35
-      const r = 26
-      const hx = Math.cos(angle) * r
-      const hz = Math.sin(angle) * r
+      const hx = Math.cos(angle) * hostRadius
+      const hz = Math.sin(angle) * hostRadius
       const carrier = new THREE.Group()
       carrier.position.set(hx, 0, hz)
       carrier.lookAt(0, 0, 0)
@@ -506,7 +709,7 @@ export class Scene3D {
       const hullColor = host.online ? '#22d3ee' : '#ef4444'
       this.attachGlbModel(carrier, { blueprintId: 'host-carrier', colorHex: hullColor, scale: 1.4, y: 0 })
 
-      // 5 animated 3D telemetry columns: CPU, RAM, DISK, GPU, VRAM
+      // 5 unit-height scaled 3D telemetry columns: CPU, RAM, DISK, GPU, VRAM
       const m = host.metrics
       const vramPct = m?.gpu?.vramTotalMiB ? Math.round((m.gpu.vramUsedMiB / m.gpu.vramTotalMiB) * 100) : 0
       const cols = [
@@ -516,10 +719,11 @@ export class Scene3D {
         { pct: m?.gpu?.utilPct ?? 0, color: 0x00ff9d },
         { pct: vramPct, color: 0xffb800 }
       ]
+      const barMeshes = []
       cols.forEach((c, cIdx) => {
         const h = Math.max(0.2, (Math.min(100, c.pct) / 100) * 3.4)
         const bar = new THREE.Mesh(
-          new THREE.BoxGeometry(0.24, h, 0.24),
+          new THREE.BoxGeometry(0.24, 1.0, 0.24),
           new THREE.MeshStandardMaterial({
             color: c.color,
             emissive: c.color,
@@ -527,11 +731,13 @@ export class Scene3D {
             roughness: 0.2
           })
         )
+        bar.scale.y = h
         bar.position.set(-1.1 + cIdx * 0.55, h / 2 + 1.4, -1.35)
         carrier.add(bar)
+        barMeshes.push(bar)
       })
+      this.hostGaugeBars.set(host.id, barMeshes)
 
-      // Rex status halo
       if (host.rex?.available) {
         const rexRing = new THREE.Mesh(
           new THREE.RingGeometry(2.6, 2.78, 32),
@@ -545,18 +751,21 @@ export class Scene3D {
         carrier.add(rexRing)
       }
 
-      this.labelEntries.push({
+      const hostLbl = {
         worldPos: new THREE.Vector3(hx, 4.6, hz),
         text: `${host.label} · ${host.online ? `CPU ${m?.cpuPct ?? 0}%` : 'OFFLINE'} · W:${host.activeWorkers}`,
         cls: !host.online ? 'alert' : host.activeWorkers > 0 ? 'working' : '',
+        priority: 60,
+        alwaysShow: false,
         pick: carrier.userData.pick
-      })
+      }
+      this.labelEntries.push(hostLbl)
+      this.hostLabelEntries.set(host.id, hostLbl)
 
-      // Orbiting Worker Drop Pods around this Host Carrier
       const hostWorkers = (snap.workers || []).filter((w) => w.host === host.id).slice(0, 10)
       hostWorkers.forEach((w, wIdx) => {
-        const wa = angle + (wIdx - (hostWorkers.length - 1) / 2) * 0.24
-        const wr = 21.8
+        const wa = angle + (wIdx - (hostWorkers.length - 1) / 2) * 0.22
+        const wr = hostRadius - 4.2
         const wx = Math.cos(wa) * wr
         const wz = Math.sin(wa) * wr
         const wy = 1.6 + (wIdx % 2) * 0.7
@@ -576,7 +785,7 @@ export class Scene3D {
       })
     })
 
-    // 3. 3D Plasma Beam Conduits (Strictly attributed Bot -> Worker only!)
+    // 3. 3D Plasma Beam Conduits (Strictly attributed Bot -> Worker only)
     for (const w of snap.workers || []) {
       if (!w.bot) continue
       const fromPos = botPosMap.get(w.bot)
@@ -607,8 +816,10 @@ export class Scene3D {
       }
     }
 
-    // 4. High-Orbit Knowledge & Capability Ring (Y = +10, R = 20)
+    // 4. High-Orbit Knowledge & Capability Ring (Y = +12.5, R = 20) — clears MAGI Core & Ramiel
     const ko = snap.knowledgeOrbit
+    const orbitY = 12.5
+    const orbitR = 20
     const orbitals = [
       {
         id: 'wiki',
@@ -645,30 +856,28 @@ export class Scene3D {
     ]
 
     const orbitRingMesh = new THREE.Mesh(
-      new THREE.TorusGeometry(20, 0.04, 8, 96),
+      new THREE.TorusGeometry(orbitR, 0.045, 8, 96),
       new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35 })
     )
     orbitRingMesh.rotation.x = Math.PI / 2
-    orbitRingMesh.position.y = 10
+    orbitRingMesh.position.y = orbitY
     this.orbitGroup.add(orbitRingMesh)
 
     orbitals.forEach((orb, idx) => {
-      const ox = Math.cos(orb.angle) * 20
-      const oz = Math.sin(orb.angle) * 20
-      const oy = 10
+      const ox = Math.cos(orb.angle) * orbitR
+      const oz = Math.sin(orb.angle) * orbitR
       const node = new THREE.Group()
-      node.position.set(ox, oy, oz)
-      node.userData.pick = { kind: 'knowledge', id: orb.id, tab: orb.tab, worldPos: new THREE.Vector3(ox, oy, oz) }
+      node.position.set(ox, orbitY, oz)
+      node.userData.pick = { kind: 'knowledge', id: orb.id, tab: orb.tab, worldPos: new THREE.Vector3(ox, orbitY, oz) }
       this.orbitGroup.add(node)
       this.pickables.push(node)
 
       this.attachGlbModel(node, { blueprintId: orb.blueprintId, colorHex: orb.colorHex, scale: 1.15, y: 0 })
-      this.animatedOrbitals.push({ node, baseY: oy, phase: idx * 1.5 })
+      this.animatedOrbitals.push({ node, baseY: orbitY, phase: idx * 1.5 })
 
-      // Subtle data tether down to MAGI Core
       const tetherGeo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(0, 3.5, 0),
-        new THREE.Vector3(ox, oy, oz)
+        new THREE.Vector3(0, 4.4, 0),
+        new THREE.Vector3(ox, orbitY, oz)
       ])
       this.orbitGroup.add(
         new THREE.Line(
@@ -678,9 +887,11 @@ export class Scene3D {
       )
 
       this.labelEntries.push({
-        worldPos: new THREE.Vector3(ox, oy + 2.8, oz),
+        worldPos: new THREE.Vector3(ox, orbitY + 2.8, oz),
         text: orb.label,
         cls: '',
+        priority: 50,
+        alwaysShow: false,
         pick: node.userData.pick
       })
     })
@@ -741,37 +952,66 @@ export class Scene3D {
     }
 
     const vec = new THREE.Vector3()
-    for (let i = 0; i < this.labelEntries.length; i++) {
-      const entry = this.labelEntries[i]
-      const el = this.labelsEl.children[i]
+    const projected = this.labelEntries.map((entry, i) => {
+      const isSel = Boolean(this.selected && this.selected.id === entry.pick.id && this.selected.kind === entry.pick.kind)
       vec.copy(entry.worldPos).project(this.camera)
-      if (vec.z > 1 || vec.z < -1) {
+      if (vec.z > 1 || vec.z < -1) return { i, visible: false, isSel, prio: 0 }
+      const x = (vec.x * 0.5 + 0.5) * w
+      const y = (-vec.y * 0.5 + 0.5) * h
+      if (x < -40 || x > w + 40 || y < -20 || y > h + 20) return { i, visible: false, isSel, prio: 0 }
+      const prio = isSel ? 100 : (entry.priority ?? 20)
+      return { i, visible: true, x, y, isSel, prio, entry }
+    })
+
+    // Priority-sorted screen-space AABB decluttering
+    const sorted = projected.filter((p) => p.visible).sort((a, b) => b.prio - a.prio)
+    const placed = []
+    const visibleSet = new Set()
+
+    for (const item of sorted) {
+      const boxW = Math.max(68, item.entry.text.length * 6.0 + 14)
+      const boxH = 20
+      const left = item.x - boxW / 2
+      const right = item.x + boxW / 2
+      const top = item.y - boxH
+      const bottom = item.y
+      const overlaps = placed.some(
+        (r) => left < r.right + 4 && right > r.left - 4 && top < r.bottom + 3 && bottom > r.top - 3
+      )
+      if (!overlaps || item.isSel || item.entry.alwaysShow) {
+        visibleSet.add(item.i)
+        placed.push({ left, right, top, bottom })
+      }
+    }
+
+    for (const p of projected) {
+      const el = this.labelsEl.children[p.i]
+      if (!p.visible || !visibleSet.has(p.i)) {
         el.style.display = 'none'
         continue
       }
-      const x = (vec.x * 0.5 + 0.5) * w
-      const y = (-vec.y * 0.5 + 0.5) * h
       el.style.display = 'block'
-      el.style.left = `${x.toFixed(1)}px`
-      el.style.top = `${y.toFixed(1)}px`
-      el.textContent = entry.text
-      const isSel = this.selected && this.selected.id === entry.pick.id && this.selected.kind === entry.pick.kind
-      el.className = `tag-3d ${entry.cls}${isSel ? ' selected' : ''}`
-      el._pick = entry.pick
+      el.style.left = `${p.x.toFixed(1)}px`
+      el.style.top = `${p.y.toFixed(1)}px`
+      el.textContent = p.entry.text
+      el.className = `tag-3d ${p.entry.cls}${p.isSel ? ' selected' : ''}`
+      el._pick = p.entry.pick
     }
   }
 
   animate() {
     if (this.disposed) return
     requestAnimationFrame(() => this.animate())
+    if (this.contextLost) return
 
-    const dt = Math.min(0.05, this.clock.getDelta())
-    const elapsed = this.clock.elapsedTime
+    this.timer.update()
+    const dt = Math.min(0.05, Math.max(0, this.timer.getDelta()))
+    const elapsed = Math.max(0, this.timer.getElapsed())
     this.gridUniforms.uTime.value = elapsed
 
     if (this.ramielHolder) {
       this.ramielHolder.rotation.y += dt * 0.45
-      this.ramielHolder.position.y = 4.2 + Math.sin(elapsed * 1.5) * 0.25
+      this.ramielHolder.position.y = (this.ramielBaseY || 6.2) + Math.sin(elapsed * 1.5) * 0.25
     }
     if (this.psychoRing) {
       this.psychoRing.rotation.z -= dt * 0.35
@@ -796,8 +1036,12 @@ export class Scene3D {
 
     if (this.tourActive) {
       this.tourAngle += dt * 0.22
-      this.camera.position.set(Math.cos(this.tourAngle) * 38, 20 + Math.sin(this.tourAngle * 0.7) * 5, Math.sin(this.tourAngle) * 38)
-      this.controls.target.set(0, 2, 0)
+      this.camera.position.set(
+        Math.cos(this.tourAngle) * 40,
+        22 + Math.sin(this.tourAngle * 0.7) * 5,
+        Math.sin(this.tourAngle) * 40
+      )
+      this.controls.target.set(0, 2.5, 0)
     } else if (this.flyTarget) {
       this.camera.position.lerp(this.flyTarget.pos, 0.1)
       this.controls.target.lerp(this.flyTarget.target, 0.1)
@@ -816,6 +1060,14 @@ export class Scene3D {
     window.removeEventListener('resize', this._onResize)
     this.canvas.removeEventListener('pointermove', this._onPointerMove)
     this.canvas.removeEventListener('click', this._onClick)
+    this.canvas.removeEventListener('webglcontextlost', this._onContextLost)
+    this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored)
+    this.timer?.dispose?.()
+    if (this.scene) disposeObject3D(this.scene)
+    for (const root of this.modelCache.values()) {
+      disposeObject3D(root)
+    }
+    this.modelCache.clear()
     this.controls?.dispose()
     this.renderer?.dispose()
   }
@@ -868,7 +1120,11 @@ export class ForgePreview3D {
     if (!this.renderer || !b64) return
     const buf = decodeBase64ToArrayBuffer(b64)
     const gltf = await new Promise((resolve, reject) => this.gltfLoader.parse(buf, '', resolve, reject))
-    while (this.modelRoot.children.length) this.modelRoot.remove(this.modelRoot.children[0])
+    while (this.modelRoot.children.length) {
+      const child = this.modelRoot.children[0]
+      disposeObject3D(child)
+      this.modelRoot.remove(child)
+    }
     this.modelRoot.add(gltf.scene)
   }
 
@@ -882,6 +1138,7 @@ export class ForgePreview3D {
 
   dispose() {
     this.disposed = true
+    if (this.scene) disposeObject3D(this.scene)
     this.controls?.dispose()
     this.renderer?.dispose()
   }

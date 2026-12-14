@@ -507,6 +507,7 @@ declare module 'orca' {
     'hq3d.getSnapshot': { output: Hq3dSnapshot }
     'hq3d.refresh': { output: Hq3dSnapshot }
     'hq3d.getModelGlb': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string }; output: ScultaCompileResult }
+    'hq3d.getBlueprintSource': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string }; output: { ok: boolean; code?: string; name?: string; error?: string } }
     'hq3d.compileSculta': { input: { code: string; strict?: boolean; assignTarget?: { kind: 'bot' | 'squad'; id: string }; modelName?: string }; output: ScultaCompileResult & { modelKey?: string } }
     'hq3d.exportSculta': { input: { code: string; format: ScultaExportFormat; strict?: boolean; view?: string; size?: number }; output: ScultaExportResult }
     'hq3d.getBotDetail': { input: { botId: string; botName?: string }; output: BotDetailInfo }

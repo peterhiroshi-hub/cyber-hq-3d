@@ -48,6 +48,7 @@ import {
   isValidEntityId,
   redactSecrets,
   resolvePathInJail,
+  resolveWritePathInJail,
   sanitizeSingleLineInput
 } from './security.ts'
 import {
@@ -59,10 +60,12 @@ import {
   collectRsiEvalMetrics,
   createDefaultCliRunner,
   diffOpsFeed,
+  discoverRexHosts,
   execFileAsync,
   extractEndpointHost,
   fetchHubRelaySnapshot,
   isWorkerStalled,
+  mapConcurrentBounded,
   normalizeWorkerState,
   parseHubRelays,
   parseKeyValueMap,
@@ -84,8 +87,26 @@ const STORAGE_MODELS_KEY = 'hq3d.customModels.v1'
 const STORAGE_BOT_MODELS_KEY = 'hq3d.botModels.v1'
 const STORAGE_WALL_TOKEN_KEY = 'hq3d.wallToken.v1'
 
-const DEFAULT_WIKI_HUB_ID = '42f84fec-0de0-8181-a385-f5016ffc4af3'
+const DEFAULT_WIKI_HUB_ID = ''
 const DEFAULT_WALL_PORT = 19779
+const MAX_CUSTOM_MODELS = 32
+const MAX_SSE_CLIENTS = 32
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return ''
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim())
+      } catch {
+        return part.slice(eq + 1).trim()
+      }
+    }
+  }
+  return ''
+}
 
 interface StoredCustomModel {
   key: string
@@ -177,6 +198,7 @@ export class CyberHq3dRuntime {
 
   private squads: TeamSquadConfig[] = []
   private themeMode: ThemeDoctrine = 'hybrid'
+  private hasPersistedTheme = false
   private customModels = new Map<string, StoredCustomModel>()
   private botModelOverrides = new Map<string, { blueprintId?: BlueprintId; customModelKey?: string | null }>()
 
@@ -210,7 +232,10 @@ export class CyberHq3dRuntime {
       this.orca.storage.get<string>(STORAGE_WALL_TOKEN_KEY).catch(() => undefined)
     ])
     if (Array.isArray(rawSquads)) this.squads = rawSquads
-    if (rawTheme === 'hybrid' || rawTheme === 'gundam' || rawTheme === 'eva') this.themeMode = rawTheme
+    if (rawTheme === 'hybrid' || rawTheme === 'gundam' || rawTheme === 'eva') {
+      this.themeMode = rawTheme
+      this.hasPersistedTheme = true
+    }
     if (Array.isArray(rawModels)) {
       for (const m of rawModels) {
         if (m && m.key && m.code) this.customModels.set(m.key, m)
@@ -271,17 +296,22 @@ export class CyberHq3dRuntime {
     const pollIntervalSec = Math.max(3, Math.min(120, Number(pollRaw) || 5))
     const wallPort = Math.max(1024, Math.min(65535, Number(wallPortRaw) || DEFAULT_WALL_PORT))
 
-    if (!this.orca?.storage && !this.themeMode) {
+    const rawCtrlEnv = String(controlEnvironment || '').trim()
+    if (rawCtrlEnv && !isValidEntityId(rawCtrlEnv)) {
+      throw new Error('Invalid controlEnvironment setting')
+    }
+
+    if (!this.hasPersistedTheme) {
       this.themeMode = defaultThemeMode
     }
 
     return {
-      controlEnvironment: String(controlEnvironment || '').trim(),
+      controlEnvironment: rawCtrlEnv,
       sshTargets: parseKeyValueMap(sshRaw),
       hubRelays: parseHubRelays(relaysRaw),
       pollIntervalSec,
       rexIntegration: rexMode,
-      llmWikiHubId: String(wikiHub || DEFAULT_WIKI_HUB_ID).trim() || DEFAULT_WIKI_HUB_ID,
+      llmWikiHubId: String(wikiHub || DEFAULT_WIKI_HUB_ID).trim(),
       defaultThemeMode,
       wallPort
     }
@@ -360,43 +390,45 @@ export class CyberHq3dRuntime {
 
     const rawNeedsYouEntries: Array<{ raw: RawNeedsYouItem; host: HostId; fallbackBot?: string }> = []
 
-    // Poll local bot dispatches & needs-you queues
-    const localBotNames = [...mergedBotsMap.keys()].filter((n) => isValidEntityId(n)).slice(0, 24)
-    await Promise.all(
-      localBotNames.map(async (botName) => {
-        const [workRes, nyRes] = await Promise.all([
-          this.cli(['bot', 'work', 'list', '--bot', botName, '--json'], 2500),
-          this.cli(['bot', 'item', 'list', '--bot', botName, '--status', 'needs-you', '--json'], 2500)
-        ])
-        const workItems = Array.isArray((workRes as { items?: unknown })?.items)
-          ? ((workRes as { items: Array<Record<string, unknown>> }).items)
-          : []
-        for (const it of workItems.slice(0, 20)) {
-          ingestDispatch({
-            bot: botName,
-            dispatchId: typeof it.dispatchId === 'string' ? it.dispatchId : null,
-            workspace: typeof it.workspace === 'string' ? it.workspace : null,
-            server: typeof it.server === 'string' ? it.server : null,
-            title: typeof it.title === 'string' ? it.title : null,
-            state: typeof it.state === 'string' ? it.state : null,
-            startedAt: typeof it.startedAt === 'number' ? it.startedAt : null
-          })
-        }
-        const nyItems = Array.isArray((nyRes as { items?: unknown })?.items)
-          ? ((nyRes as { items: RawNeedsYouItem[] }).items)
-          : []
-        for (const ny of nyItems) {
-          rawNeedsYouEntries.push({ raw: ny, host: controlHostId, fallbackBot: botName })
-        }
-      })
-    )
+    // Poll ALL local bot dispatches & needs-you queues with bounded concurrency
+    const localBotNames = [...mergedBotsMap.keys()].filter((n) => isValidEntityId(n))
+    await mapConcurrentBounded(localBotNames, 6, async (botName) => {
+      const [workRes, nyRes] = await Promise.all([
+        this.cli(['bot', 'work', 'list', '--bot', botName, '--json'], 2500),
+        this.cli(['bot', 'item', 'list', '--bot', botName, '--status', 'needs-you', '--json'], 2500)
+      ])
+      const workItems = Array.isArray((workRes as { items?: unknown })?.items)
+        ? ((workRes as { items: Array<Record<string, unknown>> }).items)
+        : []
+      for (const it of workItems.slice(0, 20)) {
+        ingestDispatch({
+          bot: botName,
+          dispatchId: typeof it.dispatchId === 'string' ? it.dispatchId : null,
+          workspace: typeof it.workspace === 'string' ? it.workspace : null,
+          server: typeof it.server === 'string' ? it.server : null,
+          title: typeof it.title === 'string' ? it.title : null,
+          state: typeof it.state === 'string' ? it.state : null,
+          startedAt: typeof it.startedAt === 'number' ? it.startedAt : null
+        })
+      }
+      const nyItems = Array.isArray((nyRes as { items?: unknown })?.items)
+        ? ((nyRes as { items: RawNeedsYouItem[] }).items)
+        : []
+      for (const ny of nyItems) {
+        rawNeedsYouEntries.push({ raw: ny, host: controlHostId, fallbackBot: botName })
+      }
+    })
 
     // Build Host nodes (local + paired remote environments)
     const hosts: HostNodeInfo[] = []
-    const localRex =
+    const [discoveredRexHosts, localRex] =
       cfg.rexIntegration === 'off'
-        ? null
-        : await collectHostRexTelemetry({ hostId: 'local', isLocal: true, rexBin })
+        ? [[], null]
+        : await Promise.all([
+            discoverRexHosts(rexBin),
+            collectHostRexTelemetry({ hostId: 'local', isLocal: true, rexBin })
+          ])
+    const rexHostByLabel = new Map(discoveredRexHosts.map((h) => [h.label.toLowerCase(), h]))
     const localPs: RawWorktreePs[] = Array.isArray((localPsRes as { worktrees?: unknown })?.worktrees)
       ? ((localPsRes as { worktrees: RawWorktreePs[] }).worktrees)
       : []
@@ -429,6 +461,7 @@ export class CyberHq3dRuntime {
         const endpointHost = extractEndpointHost(env.endpoints?.[0]?.endpoint)
         const sshTarget = cfg.sshTargets[envName] || cfg.sshTargets[envName.toLowerCase()] || ''
         const relay = cfg.hubRelays[envName] || cfg.hubRelays[envName.toLowerCase()] || null
+        const matchedRex = rexHostByLabel.get(envName.toLowerCase()) || null
         const [wRes, psRes, relaySnap, sshMetrics, remoteRex] = await Promise.all([
           this.cli(['orchestration', 'worker-list', '--environment', envName, '--json']),
           this.cli(['worktree', 'ps', '--environment', envName, '--since', '7d', '--json']),
@@ -439,8 +472,9 @@ export class CyberHq3dRuntime {
             : collectHostRexTelemetry({
                 hostId: envName,
                 isLocal: false,
-                rexHostLabel: envName,
+                rexHostLabel: matchedRex?.label || envName,
                 sshTarget: sshTarget || null,
+                endpointHost: matchedRex?.endpointHost || endpointHost,
                 rexBin
               })
         ])
@@ -500,8 +534,8 @@ export class CyberHq3dRuntime {
         primaryHost: rec.cli?.server || controlHostId,
         targetHosts: [],
         agent: rec.cli?.agent || rec.fs?.agent || 'codex',
-        state: rec.cli?.status === 'working' ? 'working' : rec.cli?.status === 'paused' ? 'paused' : 'idle',
-        chatsCount: Number(rec.cli?.chatsCount ?? 0),
+        state: rec.cli?.paused ? 'paused' : rec.cli?.status === 'working' ? 'working' : rec.cli?.status === 'paused' ? 'paused' : 'idle',
+        chatsCount: Number(rec.cli?.chats?.count ?? rec.cli?.chatsCount ?? 0),
         workspaceId: rec.cli?.workspaceId || null,
         workspacePath: rec.cli?.workspacePath || null,
         activeDispatchCount: 0,
@@ -564,7 +598,7 @@ export class CyberHq3dRuntime {
         const id = rw.id || rw.dispatchId || `${bundle.hostId}:${wsKey || workers.length}`
         workers.push({
           id,
-          title: rw.title || ps?.title || rw.branch || 'Worker',
+          title: rw.title || ps?.displayName || ps?.title || rw.branch || 'Worker',
           host: bundle.hostId,
           bot: attr.botName,
           parentBotWorkspaceId: attr.parentBotWorkspaceId,
@@ -575,7 +609,7 @@ export class CyberHq3dRuntime {
           workspaceId: rw.workspaceId || ps?.worktreeId || null,
           workspacePath: rw.workspacePath || rw.workspace || ps?.path || '',
           sessionId: rw.sessionId || agentRow?.sessionId || null,
-          terminalId: rw.terminalId || agentRow?.terminalId || null,
+          terminalId: rw.terminalId || rw.terminal || agentRow?.terminalId || null,
           dispatchId: rw.dispatchId || null,
           sessionTitle: agentRow?.title || ps?.comment || null,
           activeToolName: agentRow?.toolName || null,
@@ -681,7 +715,7 @@ export class CyberHq3dRuntime {
       })),
       config: {
         wallUrl: this.wallUrl,
-        llmWikiHubId: cfg.llmWikiHubId,
+        llmWikiHubId: cfg.llmWikiHubId || knowledgeOrbit.wiki.hubId,
         pollIntervalSec: cfg.pollIntervalSec,
         rexMode: cfg.rexIntegration
       },
@@ -703,17 +737,17 @@ export class CyberHq3dRuntime {
 
   private broadcastSnapshot(snap: Hq3dSnapshot): void {
     this.orca?.panels?.post('hq3d.snapshot', snap)
-    this.orca?.statusBar?.update('hq3d-status', {
-      text: `HQ3D · D${snap.summary.defcon} · ${snap.summary.workingBots}/${snap.summary.totalBots} MECHA`,
-      tooltip: `Cyber HQ 3D: ${snap.summary.activeWorkers} active workers, ${snap.summary.needsYouCount} needs you`
-    })
     const data = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`
     for (const res of this.sseClients) {
       if (res.destroyed || res.writableEnded) {
         this.sseClients.delete(res)
         continue
       }
-      res.write(data)
+      try {
+        res.write(data)
+      } catch {
+        this.sseClients.delete(res)
+      }
     }
   }
 
@@ -779,31 +813,60 @@ export class CyberHq3dRuntime {
           cached: res.cached
         }
       }
+      case 'hq3d.getBlueprintSource': {
+        const customKey = typeof body.customModelKey === 'string' ? body.customModelKey : ''
+        if (customKey && this.customModels.has(customKey)) {
+          const m = this.customModels.get(customKey)!
+          return { ok: true, code: m.code, name: m.name }
+        }
+        const rawBp = typeof body.blueprintId === 'string' ? body.blueprintId : ''
+        const bpId: BlueprintId = isValidBlueprintId(rawBp) ? rawBp : 'gundam-command'
+        const colorHex = typeof body.colorHex === 'string' ? body.colorHex : undefined
+        return { ok: true, code: renderBlueprintScript(bpId, colorHex), name: bpId }
+      }
       case 'hq3d.compileSculta': {
         const code = typeof body.code === 'string' ? body.code : ''
         const strict = body.strict !== false
+        const assignTarget = body.assignTarget as { kind?: unknown; id?: unknown } | undefined
+        if (assignTarget !== undefined && assignTarget !== null) {
+          const tKind = assignTarget.kind
+          const tId = typeof assignTarget.id === 'string' ? assignTarget.id.trim() : ''
+          const validSquad = tKind === 'squad' && this.squads.some((s) => s.id === tId)
+          const validBot =
+            tKind === 'bot' &&
+            (this.latestSnapshot?.bots || []).some((b) => b.id === tId || b.name === tId)
+          if (!validSquad && !validBot) {
+            return { ok: false, error: 'Invalid assignTarget' }
+          }
+        }
         try {
           const compiled = await this.sculta.compileScriptToGlb(code, { strict, name: 'forge-custom' })
           let modelKey: string | undefined
-          const assignTarget = body.assignTarget as { kind?: 'bot' | 'squad'; id?: string } | undefined
-          if (assignTarget?.kind && assignTarget?.id) {
+          if (assignTarget?.kind && typeof assignTarget?.id === 'string' && assignTarget.id.trim()) {
+            const targetId = assignTarget.id.trim()
             modelKey = `custom-${Date.now().toString(36)}`
+            if (this.customModels.has(modelKey)) this.customModels.delete(modelKey)
             this.customModels.set(modelKey, {
               key: modelKey,
               name: sanitizeSingleLineInput(body.modelName, 48) || modelKey,
               code,
               updatedAt: Date.now()
             })
+            while (this.customModels.size > MAX_CUSTOM_MODELS) {
+              const oldest = this.customModels.keys().next().value
+              if (!oldest) break
+              this.customModels.delete(oldest)
+            }
             await this.saveCustomModels()
             if (assignTarget.kind === 'squad') {
-              const sq = this.squads.find((s) => s.id === assignTarget.id)
+              const sq = this.squads.find((s) => s.id === targetId)
               if (sq) {
                 sq.customModelKey = modelKey
                 await this.saveSquads(this.squads)
               }
             } else if (assignTarget.kind === 'bot') {
-              const cur = this.botModelOverrides.get(assignTarget.id) || {}
-              this.botModelOverrides.set(assignTarget.id, { ...cur, customModelKey: modelKey })
+              const cur = this.botModelOverrides.get(targetId) || {}
+              this.botModelOverrides.set(targetId, { ...cur, customModelKey: modelKey })
               await this.saveBotOverrides()
             }
             await this.refreshSnapshot()
@@ -895,11 +958,22 @@ export class CyberHq3dRuntime {
         return { opened: Boolean(wsId || termId), detail: wsId ? `Focused workspace ${wsId}` : 'No target workspace' }
       }
       case 'hq3d.openNeedsYou': {
-        const botName = typeof body.botName === 'string' ? body.botName : ''
+        const botName = typeof body.botName === 'string' ? body.botName.trim() : ''
         if (botName) {
           return await this.kernel.openBotChat(botName, typeof body.chatId === 'string' ? body.chatId : undefined)
         }
-        return { opened: false, detail: 'No bot specified' }
+        const wsId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : ''
+        const termId = typeof body.terminalId === 'string' ? body.terminalId.trim() : ''
+        if (wsId && this.orca?.host) {
+          await this.orca.host.call('workspace.open', { workspaceId: wsId }).catch(() => null)
+        }
+        if (termId && this.orca?.host) {
+          await this.orca.host.call('terminal.focus', { terminalId: termId }).catch(() => null)
+        }
+        if (wsId || termId) {
+          return { opened: true, detail: wsId ? `Opened workspace ${wsId}` : `Focused terminal ${termId}` }
+        }
+        return { opened: false, detail: 'No bot, workspace, or terminal specified' }
       }
       case 'hq3d.manageItem': {
         return await this.kernel.manageItem(body as unknown as ManageItemInput)
@@ -908,7 +982,10 @@ export class CyberHq3dRuntime {
         return await this.kernel.inspectWorker(typeof body.dispatchId === 'string' ? body.dispatchId : undefined)
       }
       case 'hq3d.stopWorker': {
-        const res = await this.kernel.stopWorker(String(body.dispatchId || ''), Boolean(body.confirm))
+        if (body.confirm !== true) {
+          return { ok: false, detail: 'Explicit confirm=true required before stopping worker' }
+        }
+        const res = await this.kernel.stopWorker(String(body.dispatchId || ''), true)
         if (res.ok) await this.refreshSnapshot()
         return res
       }
@@ -924,6 +1001,7 @@ export class CyberHq3dRuntime {
         const nextMode: ThemeDoctrine =
           body.themeMode === 'gundam' || body.themeMode === 'eva' ? body.themeMode : 'hybrid'
         this.themeMode = nextMode
+        this.hasPersistedTheme = true
         await this.orca?.storage?.set(STORAGE_THEME_KEY, nextMode).catch(() => undefined)
         await this.refreshSnapshot()
         return { ok: true, themeMode: nextMode }
@@ -969,13 +1047,29 @@ export class CyberHq3dRuntime {
       case 'hq3d.saveVideo': {
         const b64 = typeof body.base64 === 'string' ? body.base64 : ''
         if (!b64) return { saved: false, path: null, bytes: 0, error: 'Empty video payload' }
-        const buf = Buffer.from(b64, 'base64')
         const outDir = path.join(os.homedir(), 'Downloads')
         await fs.mkdir(outDir, { recursive: true })
-        const safeName = sanitizeSingleLineInput(body.filename, 80).replace(/[^A-Za-z0-9._-]/g, '_') || `cyber-hq-3d-${Date.now()}.webm`
-        const outPath = path.join(outDir, safeName)
-        await fs.writeFile(outPath, buf)
-        return { saved: true, path: outPath, bytes: buf.byteLength }
+        const rawSafe = sanitizeSingleLineInput(body.filename, 80)
+          .replace(/[^A-Za-z0-9._-]/g, '_')
+          .replace(/^\.+/, '')
+        const safeName = rawSafe || `cyber-hq-3d-${Date.now()}.webm`
+        const ext = path.extname(safeName).toLowerCase()
+        if (ext !== '.webm' && ext !== '.mp4') {
+          return { saved: false, path: null, bytes: 0, error: 'Unsupported video extension (only .webm and .mp4 allowed)' }
+        }
+        try {
+          const outPath = await resolveWritePathInJail(outDir, safeName)
+          const buf = Buffer.from(b64, 'base64')
+          await fs.writeFile(outPath, buf)
+          return { saved: true, path: outPath, bytes: buf.byteLength }
+        } catch (err: unknown) {
+          return {
+            saved: false,
+            path: null,
+            bytes: 0,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
       }
       case 'hq3d.openFullscreenWall': {
         if (!this.wallUrl) {
@@ -1000,7 +1094,7 @@ export class CyberHq3dRuntime {
     }
     const targetPort = preferredPort ?? this.wallPort
     const assetsRoot = path.join(this.pluginRoot, 'assets')
-    const panelPath = path.join(this.pluginRoot, 'src', 'panel.html')
+    const panelPath = path.join(this.pluginRoot, 'panel.html')
 
     const srv = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res, srv, assetsRoot, panelPath).catch((err) => {
@@ -1084,10 +1178,11 @@ export class CyberHq3dRuntime {
       return
     }
 
-    // Token check for HTML & all /api/* routes
+    // Token check for HTML & all /api/* routes (query param, header, or SameSite=Strict session cookie)
     const rawHdrTok = req.headers['x-hq-token']
     const hdrTok = Array.isArray(rawHdrTok) ? rawHdrTok[0] : rawHdrTok
-    const suppliedTok = params.get('token') || hdrTok || ''
+    const cookieTok = parseCookieValue(req.headers.cookie, 'hq3d_session')
+    const suppliedTok = params.get('token') || hdrTok || cookieTok || ''
     if (!constantTimeTokenEqual(suppliedTok, this.wallToken)) {
       res.writeHead(403, { 'Content-Type': 'text/plain' })
       res.end('Forbidden')
@@ -1096,10 +1191,19 @@ export class CyberHq3dRuntime {
 
     if (pathname === '/' && req.method === 'GET') {
       let html = await fs.readFile(panelPath, 'utf8')
-      html = html.replace(/\.\.\/assets\//g, '/assets/')
+      html = html.replace(/(?:\.\.\/|\.\/)assets\//g, '/assets/')
       const inject = `<script>window.__HQ3D_TOKEN__ = ${JSON.stringify(this.wallToken)};</script>`
       html = html.replace('</head>', `${inject}\n</head>`)
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy':
+          "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'",
+        'Set-Cookie': `hq3d_session=${encodeURIComponent(this.wallToken)}; HttpOnly; SameSite=Strict; Path=/`
+      })
       res.end(html)
       return
     }
@@ -1112,6 +1216,11 @@ export class CyberHq3dRuntime {
     }
 
     if (pathname === '/api/stream' && req.method === 'GET') {
+      if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+        res.writeHead(429, { 'Content-Type': 'text/plain' })
+        res.end('Too many SSE clients')
+        return
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -1119,10 +1228,25 @@ export class CyberHq3dRuntime {
       })
       this.sseClients.add(res)
       if (this.latestSnapshot) {
-        res.write(`event: snapshot\ndata: ${JSON.stringify(this.latestSnapshot)}\n\n`)
+        try {
+          res.write(`event: snapshot\ndata: ${JSON.stringify(this.latestSnapshot)}\n\n`)
+        } catch {
+          this.sseClients.delete(res)
+          return
+        }
       }
       const hb = setInterval(() => {
-        if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n')
+        if (res.destroyed || res.writableEnded) {
+          clearInterval(hb)
+          this.sseClients.delete(res)
+          return
+        }
+        try {
+          res.write(': heartbeat\n\n')
+        } catch {
+          clearInterval(hb)
+          this.sseClients.delete(res)
+        }
       }, 15000)
       req.on('close', () => {
         clearInterval(hb)
@@ -1135,6 +1259,17 @@ export class CyberHq3dRuntime {
     if (modelMatch && req.method === 'GET') {
       const modelId = modelMatch[1]
       const colorHex = params.get('color') || undefined
+      if (modelId.startsWith('custom-')) {
+        if (!this.customModels.has(modelId)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain' })
+          res.end('Model not found')
+          return
+        }
+      } else if (!isValidBlueprintId(modelId)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' })
+        res.end('Blueprint not found')
+        return
+      }
       const out = await this.getModelGlbBytes(
         modelId.startsWith('custom-')
           ? { customModelKey: modelId, colorHex }
@@ -1158,9 +1293,11 @@ export class CyberHq3dRuntime {
         res.end('Forbidden')
         return
       }
-      const body = await readJsonBody(req)
+      const maxBytes = pathname === '/api/save-video' ? 64 * 1024 * 1024 : 8 * 1024 * 1024
+      const body = await readJsonBody(req, maxBytes)
       const postRouteToRpc: Record<string, string> = {
         '/api/refresh': 'hq3d.refresh',
+        '/api/sculta/source': 'hq3d.getBlueprintSource',
         '/api/sculta/compile': 'hq3d.compileSculta',
         '/api/sculta/export': 'hq3d.exportSculta',
         '/api/bot-detail': 'hq3d.getBotDetail',
@@ -1240,6 +1377,7 @@ const RPC_METHODS = [
   'hq3d.getSnapshot',
   'hq3d.refresh',
   'hq3d.getModelGlb',
+  'hq3d.getBlueprintSource',
   'hq3d.compileSculta',
   'hq3d.exportSculta',
   'hq3d.getBotDetail',
@@ -1289,6 +1427,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     void runtime.refreshSnapshot().catch(() => undefined)
   })
   orca.events.on('workspace.removed', () => {
+    void runtime.refreshSnapshot().catch(() => undefined)
+  })
+  orca.settings?.onChange?.(() => {
     void runtime.refreshSnapshot().catch(() => undefined)
   })
 

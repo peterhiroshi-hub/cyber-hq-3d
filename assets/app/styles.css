@@ -16,17 +16,23 @@
 }
 
 body.theme-gundam {
+  --bg: #050f22;
+  --panel: rgba(8, 20, 42, 0.88);
+  --panel-solid: #0a1832;
   --accent: #38bdf8;
   --accent-2: #fbbf24;
   --accent-3: #00ff9d;
-  --border: rgba(56, 189, 248, 0.30);
+  --border: rgba(56, 189, 248, 0.36);
 }
 
 body.theme-eva {
-  --accent: #ff7b00;
+  --bg: #12040a;
+  --panel: rgba(24, 7, 14, 0.88);
+  --panel-solid: #18070f;
+  --accent: #ff6b00;
   --accent-2: #a3ff12;
-  --accent-3: #ff2a5f;
-  --border: rgba(255, 123, 0, 0.34);
+  --accent-3: #ff1e56;
+  --border: rgba(255, 107, 0, 0.42);
 }
 
 * {
@@ -191,7 +197,13 @@ html, body {
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
-  background: radial-gradient(circle at 50% 45%, rgba(0, 120, 180, 0.12), transparent 65%);
+  background: radial-gradient(circle at 50% 45%, rgba(0, 120, 180, 0.14), transparent 65%);
+}
+body.theme-gundam .stage-wrap {
+  background: radial-gradient(circle at 50% 45%, rgba(56, 189, 248, 0.16), transparent 65%);
+}
+body.theme-eva .stage-wrap {
+  background: radial-gradient(circle at 50% 45%, rgba(255, 90, 0, 0.16), transparent 65%);
 }
 
 #scene-canvas {

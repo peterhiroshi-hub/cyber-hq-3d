@@ -161,7 +161,10 @@ export class ScultaKernel {
           const raw = await fs.readFile(rawPath)
           return new Uint8Array(raw)
         }
-      })()
+      })().catch((err) => {
+        this.wasmBytesPromise = null
+        throw err
+      })
     }
     return this.wasmBytesPromise
   }
@@ -183,7 +186,10 @@ export class ScultaKernel {
         }
         const wasmBytes = await this.getWasmBytes()
         return edgeMod.loadSculta(wasmBytes)
-      })()
+      })().catch((err) => {
+        this.enginePromise = null
+        throw err
+      })
     }
     return this.enginePromise
   }
@@ -205,6 +211,9 @@ export class ScultaKernel {
     const normalizedCode = String(code || '').trim()
     if (!normalizedCode) {
       throw new Error('Sculta-Pipe script cannot be empty')
+    }
+    if (normalizedCode.length > 64 * 1024) {
+      throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
     }
     if (normalizedCode.length > 64 * 1024) {
       throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
@@ -287,6 +296,9 @@ export class ScultaKernel {
     const normalizedCode = String(code || '').trim()
     if (!normalizedCode) {
       throw new Error('Sculta-Pipe script cannot be empty')
+    }
+    if (normalizedCode.length > 64 * 1024) {
+      throw new Error('Sculta-Pipe script exceeds 64 KiB safety limit')
     }
     const t0 = performance.now()
     const engine = await this.getEngine()
