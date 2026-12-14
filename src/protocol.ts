@@ -1,5 +1,15 @@
 import type { BlueprintId, ScultaBlueprintMeta } from './sculta-blueprints.ts'
-import type { ScultaAggregateInvariants, ScultaExportFormat } from './sculta-engine.ts'
+import type {
+  ScultaAggregateInvariants,
+  ScultaExportFormat,
+  ScultaLintReport,
+  ScultaPartContact,
+  ScultaPartInvariants,
+  ScultaSyncStatus,
+  ScultaUnit,
+  ScultaView
+} from './sculta-engine.ts'
+import type { ScultaFeaturesResult } from 'sculta-3d'
 
 export type HostId = 'local' | string
 export type ThemeDoctrine = 'hybrid' | 'gundam' | 'eva'
@@ -306,6 +316,7 @@ export interface Hq3dSnapshot {
   rsiEval: RsiEvalMetrics | null
   knowledgeOrbit: KnowledgeOrbitSummary
   blueprints: readonly ScultaBlueprintMeta[]
+  studioPresets?: readonly ScultaStudioPresetMeta[]
   customModels: Array<{ key: string; name: string; updatedAt: number }>
   config: {
     wallUrl: string | null
@@ -422,14 +433,25 @@ export interface MemoryBotEntry {
   dailyNotes: Array<{ name: string; content: string; mtimeMs: number }>
 }
 
+export interface ScultaStudioPresetMeta {
+  id: string
+  name: string
+  category: 'fleet' | 'showcase'
+  unit: ScultaUnit
+  description: string
+  blueprintId?: BlueprintId
+}
+
 export interface ScultaCompileResult {
   ok: boolean
   glbBase64?: string
   invariants?: ScultaAggregateInvariants
+  parts?: Record<string, ScultaPartInvariants>
   diagnostics?: {
     warnings: string[]
     lintClean: boolean
     lintFindings: Array<{ severity: string; code: string; part: string; message: string }>
+    contacts?: ScultaPartContact[]
     diff: string
   }
   durationMs?: number
@@ -446,6 +468,79 @@ export interface ScultaExportResult {
   dataBase64?: string
   invariants?: ScultaAggregateInvariants
   durationMs?: number
+  error?: string
+}
+
+export type ScultaStudioActionInput =
+  | {
+      action: 'eval'
+      studioId?: string
+      code: string
+      strict?: boolean
+      replace?: boolean
+      unit?: ScultaUnit
+      part?: string
+      includePng?: boolean
+      includeSvg?: boolean
+      view?: ScultaView
+      size?: number
+    }
+  | {
+      action: 'renderPng'
+      studioId?: string
+      code?: string
+      strict?: boolean
+      replace?: boolean
+      unit?: ScultaUnit
+      view?: ScultaView
+      size?: number
+    }
+  | {
+      action: 'renderSvg'
+      studioId?: string
+      code?: string
+      strict?: boolean
+      replace?: boolean
+      unit?: ScultaUnit
+    }
+  | {
+      action: 'features'
+      studioId?: string
+      part?: string
+    }
+  | {
+      action: 'tx'
+      studioId?: string
+      txAction: 'checkpoint' | 'rollback' | 'undo' | 'reset'
+      tag?: string
+      part?: string
+      includePng?: boolean
+      includeSvg?: boolean
+      view?: ScultaView
+      size?: number
+    }
+
+export interface ScultaStudioResult {
+  ok: boolean
+  studioId: string
+  unit?: ScultaUnit
+  glbBase64?: string
+  pngBase64?: string
+  svg?: string
+  invariants?: ScultaAggregateInvariants
+  parts?: Record<string, ScultaPartInvariants>
+  lint?: ScultaLintReport
+  sync?: ScultaSyncStatus
+  features?: ScultaFeaturesResult | null
+  txMessage?: string
+  durationMs?: number
+  error?: string
+}
+
+export interface ScultaSpecResult {
+  ok: boolean
+  topic: string
+  spec: string
   error?: string
 }
 
@@ -507,10 +602,23 @@ declare module 'orca' {
   interface PluginRequests {
     'hq3d.getSnapshot': { output: Hq3dSnapshot }
     'hq3d.refresh': { output: Hq3dSnapshot }
-    'hq3d.getModelGlb': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string }; output: ScultaCompileResult }
-    'hq3d.getBlueprintSource': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string }; output: { ok: boolean; code?: string; name?: string; error?: string } }
-    'hq3d.compileSculta': { input: { code: string; strict?: boolean; assignTarget?: { kind: 'bot' | 'squad'; id: string }; modelName?: string }; output: ScultaCompileResult & { modelKey?: string } }
-    'hq3d.exportSculta': { input: { code: string; format: ScultaExportFormat; strict?: boolean; view?: string; size?: number }; output: ScultaExportResult }
+    'hq3d.getModelGlb': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string; includeDiagnostics?: boolean }; output: ScultaCompileResult }
+    'hq3d.getModelBundle': {
+      input: {
+        specs: Array<{ blueprintId?: string; customModelKey?: string; colorHex?: string }>
+        maxBytes?: number
+      }
+      output: {
+        ok: boolean
+        models: Record<string, ScultaCompileResult>
+        truncated?: boolean
+      }
+    }
+    'hq3d.getBlueprintSource': { input: { blueprintId?: string; customModelKey?: string; colorHex?: string; presetId?: string }; output: { ok: boolean; code?: string; name?: string; unit?: ScultaUnit; error?: string } }
+    'hq3d.compileSculta': { input: { code: string; strict?: boolean; unit?: ScultaUnit; assignTarget?: { kind: 'bot' | 'squad'; id: string }; modelName?: string }; output: ScultaCompileResult & { modelKey?: string } }
+    'hq3d.exportSculta': { input: { code: string; format: ScultaExportFormat; strict?: boolean; unit?: ScultaUnit; view?: string; size?: number }; output: ScultaExportResult }
+    'hq3d.studioAction': { input: ScultaStudioActionInput; output: ScultaStudioResult }
+    'hq3d.studioSpec': { input: { topic?: string }; output: ScultaSpecResult }
     'hq3d.getBotDetail': { input: { botId: string; botName?: string }; output: BotDetailInfo }
     'hq3d.updateBotSoul': { input: { botDir: string; content: string }; output: { ok: boolean; backupPath?: string; error?: string } }
     'hq3d.sendBotMessage': { input: { targetKind: 'bot' | 'squad'; targetId: string; type: 'handoff' | 'question'; subject: string; body: string }; output: { ok: boolean; receipts: Array<{ bot: string; ok: boolean; detail: string }> } }

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "cyber-hq-3d",
   "name": "Cyber HQ 3D · Mecha Command OS",
-  "version": "0.1.0",
-  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js PBR: Gundam x EVA Mecha Command visualization, full multi-host & Rex 1.0.1 fleet telemetry, Knowledge & Capability Orbital Stations (LLM Wiki, Memory, Skills, MCP), and full Orca-kernel Bot & Team control + interactive Sculta-Pipe 3D Mecha Forge.",
+  "version": "0.2.0",
+  "description": "Standalone 3D Orca plugin powered by Sculta-3D WASM CAD and Three.js Studio PBR: Gundam x EVA 3D Command Theater with PMREM IBL & Squad Hangar Sectors, 4-view UI (3D Theater, Fleet & Ops, Rex War Room, Sculta CAD Studio), multi-host & active Bot telemetry, Knowledge Orbitals, and full Orca-kernel control.",
   "author": {
     "name": "peterhiroshi-hub",
     "url": "https://github.com/peterhiroshi-hub"
@@ -19,26 +19,32 @@
   "screenshots": [
     {
       "path": "assets/cover.webp",
-      "alt": "Cyber HQ 3D command overview with MAGI Core, inner Bot Mecha hangar ring, outer Compute Host Carriers, active Plasma Conduits, and high-orbit Knowledge Stations",
-      "caption": "Hybrid NERV x UC Doctrine — Multi-Squad Gundam x EVA 3D Command Theater",
+      "alt": "Hybrid NERV x UC 3D Theater with Live Ops HUD, Host Carriers, Mecha Hangar, and Executive Brief",
+      "caption": "Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-gundam.webp",
-      "alt": "Gundam UC doctrine close-up inside the Mecha Hangar showing V-fin Command and Assault mobile suits, emerald Psycho-Frame glow, and orbital telemetry",
-      "caption": "Gundam UC Doctrine — Mecha Hangar Close-Up & Psycho-Frame Telemetry",
+      "alt": "Gundam UC Doctrine close-up inside the Mecha Hangar with Studio PBR lighting and Sculta CAD crease edges",
+      "caption": "Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-eva.webp",
-      "alt": "EVA NERV doctrine amber and crimson Central Dogma GeoFront alongside the Bots and Teams Squad Manager drawer",
-      "caption": "EVA NERV Doctrine — Central Dogma Alert Grid & Bots/Teams Squad Manager",
+      "alt": "Fleet and Ops 2D Command Matrix showing GPU/CPU Host telemetry, active Workers, and Squads grid",
+      "caption": "Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-rex.webp",
+      "alt": "Rex 1.0.1 War Room and OSC 7501 Cockpit with live terminal stream previews and two-step arm decisions",
+      "caption": "Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-forge.webp",
-      "alt": "Interactive Sculta-Pipe 3D Mecha Forge compiling parametric watertight CAD blueprints via sculta-3d WASM with real-time Three.js preview",
-      "caption": "Sculta-Pipe 3D Mecha Forge — Sub-10ms Pure-Rust WASM CAD & Live GLB/STL/STEP Export",
+      "alt": "Sculta CAD Studio showing pure-Rust WASM 3D PBR rendering, deterministic lint critic, feature inspector, and multi-format export",
+      "caption": "Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export",
       "theme": "dark"
     }
   ],

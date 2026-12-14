@@ -5,8 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
 import { OrcaKernelService, defaultBlueprintForRole, inferBotRole } from './orca-kernel.ts'
-import type { BotNodeInfo } from './protocol.ts'
-import { SCULTA_BLUEPRINTS, renderBlueprintScript } from './sculta-blueprints.ts'
+import type { BotNodeInfo, Hq3dSnapshot, WorkerNodeInfo } from './protocol.ts'
+import { SCULTA_BLUEPRINTS, SCULTA_STUDIO_PRESETS, renderBlueprintScript, renderShowcasePresetScript } from './sculta-blueprints.ts'
 import { ScultaKernel, assertValidGlb } from './sculta-engine.ts'
 import {
   REDACTED,
@@ -27,10 +27,15 @@ import {
   attributeWorkerToBot,
   buildRexFleetOverview,
   diffOpsFeed,
+  discoverHostDescriptors,
+  discoverRexHosts,
+  extractWorktreeAgentActivity,
   isWorkerStalled,
+  resolveBin,
+  sanitizeActiveTitle,
   unwrapOrcaCliEnvelope
 } from './telemetry.ts'
-import { CyberHq3dRuntime } from './worker.ts'
+import { CyberHq3dRuntime, buildPanelPushSnapshot } from './worker.ts'
 
 describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
   const kernel = new ScultaKernel()
@@ -53,6 +58,39 @@ describe('1. Sculta-3D WASM CAD Engine & All 13 Parametric Blueprints', () => {
       assert.equal(warm.cached, true, `${bp.id} second compile must hit SHA-256 LRU cache`)
       assert.equal(warm.sha256, cold.sha256)
       assert.equal(warm.glb.byteLength, cold.glb.byteLength)
+    }
+
+    // Craftsmanship Gate: every built-in blueprint & showcase preset must pass strict eval + lint({ includeRawBox: true })
+    const engine = await kernel.getEngine()
+    for (const bp of SCULTA_BLUEPRINTS) {
+      const sess = engine.createSession()
+      try {
+        const obs = sess.eval(renderBlueprintScript(bp.id, bp.defaultAccentHex), { strict: true })
+        assert.equal(obs.ok, true, `${bp.id} strict eval must pass`)
+        for (const [partName, inv] of Object.entries(obs.parts)) {
+          assert.equal(inv.watertight, true, `${bp.id}:${partName} must be watertight`)
+          assert.equal(inv.non_manifold_edges, 0, `${bp.id}:${partName} NM must be 0`)
+          assert.equal(inv.boundary_edges, 0, `${bp.id}:${partName} B must be 0`)
+        }
+        const lint = sess.lint({ includeRawBox: true })
+        assert.equal(lint.clean, true, `${bp.id} lint({ includeRawBox: true }) must be clean: ${JSON.stringify(lint.findings)}`)
+        assert.equal(lint.findings.some((f) => f.code === 'PART_INTERSECTION' || f.code === 'FLOATING_SHELL' || f.code === 'RAW_BOX'), false)
+      } finally {
+        sess.free()
+      }
+    }
+    for (const pr of SCULTA_STUDIO_PRESETS.filter((p) => p.category === 'showcase')) {
+      const code = renderShowcasePresetScript(pr.id)
+      assert.ok(code, `missing showcase script for ${pr.id}`)
+      const sess = engine.createSession()
+      try {
+        const obs = sess.eval(code, { strict: true, unit: pr.unit })
+        assert.equal(obs.ok, true, `${pr.id} strict eval must pass`)
+        const lint = sess.lint({ includeRawBox: true })
+        assert.equal(lint.clean, true, `${pr.id} lint({ includeRawBox: true }) must be clean: ${JSON.stringify(lint.findings)}`)
+      } finally {
+        sess.free()
+      }
     }
   })
 
@@ -390,7 +428,8 @@ describe('5. Loopback Wall Server HTTP Security, Models & Static Assets', () => 
     const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
     const runtime = new CyberHq3dRuntime(null, {
       kernel,
-      cli: async () => null
+      cli: async () => null,
+      rexBin: null
     })
     runtime.wallToken = 'test-secret-token-0123456789abcdef'
     await runtime.startWallServer(0)
@@ -646,6 +685,8 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     assert.equal(isValidBotName('line\nbreak'), false)
     assert.equal(isValidBotName('HQ Copilot\n'), false)
     assert.equal(isValidBotName('\tHQ Copilot'), false)
+    assert.equal(isValidBotName('HQ\rCopilot'), false)
+    assert.equal(isValidBotName('HQ\0Copilot'), false)
   })
 
   it('classifies inferBotRole from name first and preserves Gundam x EVA diversity across group-*-team Squads', () => {
@@ -793,5 +834,691 @@ describe('6. R2 Real-Fleet Polish: Bot Names With Spaces, Multi-Squad Clustering
     assert.deepEqual(recorded[1], ['bot', 'chats', 'open', '--bot', 'Alpha Leader', '--focus'])
 
     await fs.rm(tmpBots, { recursive: true, force: true })
+  })
+})
+
+describe('7. v0.2.0 Sculta CAD Studio & Multi-Host / Active-Bot Telemetry', () => {
+  it('supports Sculta CAD Studio lint, features, tx checkpoint/undo/rollback/reset, quad PNG, SVG, spec, and unit-aware exports', async () => {
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-studio-'))
+    const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+    const runtime = new CyberHq3dRuntime(null, { kernel, cli: async () => null, rexBin: null })
+
+    try {
+      const flangeSrc = (await runtime.handleRpc('hq3d.getBlueprintSource', { presetId: 'flange-5hole' })) as {
+        ok: boolean
+        code?: string
+        unit?: string
+      }
+      assert.equal(flangeSrc.ok, true)
+      assert.equal(flangeSrc.unit, 'mm')
+      assert.ok(flangeSrc.code?.includes('revolve'))
+
+      // Eval + lint + features + syncStatus
+      const evalRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'eval',
+        studioId: 'test-studio',
+        code: flangeSrc.code,
+        strict: true,
+        unit: 'mm'
+      })) as {
+        ok: boolean
+        lint?: { clean: boolean }
+        sync?: { rev: number; parts: number }
+        features?: { features?: { cylinders?: unknown[]; planes?: unknown[] } }
+        glbBase64?: string
+      }
+      assert.equal(evalRes.ok, true)
+      assert.equal(evalRes.lint?.clean, true)
+      assert.ok((evalRes.sync?.rev ?? 0) >= 1)
+      assert.ok((evalRes.features?.features?.cylinders?.length ?? 0) >= 1)
+      assert.ok(evalRes.glbBase64)
+
+      // Explicit features lookup
+      const featRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'features',
+        studioId: 'test-studio',
+        part: 'flange'
+      })) as { ok: boolean; features?: { part: string } }
+      assert.equal(featRes.ok, true)
+      assert.equal(featRes.features?.part, 'flange')
+
+      // Transactions: checkpoint -> second eval -> undo -> rollback -> reset
+      const ckptRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'tx',
+        studioId: 'test-studio',
+        txAction: 'checkpoint',
+        tag: 'default'
+      })) as { ok: boolean; txMessage?: string }
+      assert.equal(ckptRes.ok, true)
+      assert.ok(ckptRes.txMessage?.includes('checkpoint'))
+
+      const eval2 = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'eval',
+        studioId: 'test-studio',
+        code: 'cap = box(10, 10, 4, z0=0) | bevel(top_rim, 0.5, segs=2)',
+        strict: true,
+        unit: 'mm'
+      })) as { ok: boolean; sync?: { last_part: string | null } }
+      assert.equal(eval2.ok, true)
+      assert.equal(eval2.sync?.last_part, 'cap')
+
+      const undoRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'tx',
+        studioId: 'test-studio',
+        txAction: 'undo'
+      })) as { ok: boolean; sync?: { last_part: string | null } }
+      assert.equal(undoRes.ok, true)
+      assert.equal(undoRes.sync?.last_part, 'flange')
+
+      const rbRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'tx',
+        studioId: 'test-studio',
+        txAction: 'rollback',
+        tag: 'default'
+      })) as { ok: boolean; sync?: { last_part: string | null } }
+      assert.equal(rbRes.ok, true)
+
+      // Quad PNG + SVG Blueprint
+      const pngRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'renderPng',
+        studioId: 'test-studio',
+        view: 'quad',
+        size: 512
+      })) as { ok: boolean; pngBase64?: string }
+      assert.equal(pngRes.ok, true)
+      const pngBytes = Buffer.from(pngRes.pngBase64 || '', 'base64')
+      assert.equal(pngBytes[0], 0x89)
+      assert.equal(pngBytes[1], 0x50)
+
+      const svgRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'renderSvg',
+        studioId: 'test-studio'
+      })) as { ok: boolean; svg?: string }
+      assert.equal(svgRes.ok, true)
+      assert.ok(svgRes.svg?.includes('<svg'))
+
+      // Spec & SpecTopic
+      const coreSpec = (await runtime.handleRpc('hq3d.studioSpec', { topic: 'core' })) as { ok: boolean; spec: string }
+      assert.equal(coreSpec.ok, true)
+      assert.ok(coreSpec.spec.includes('Sculta-Pipe'))
+      const deformSpec = (await runtime.handleRpc('hq3d.studioSpec', { topic: 'deform' })) as { ok: boolean; spec: string }
+      assert.equal(deformSpec.ok, true)
+      assert.ok(deformSpec.spec.includes('solidify'))
+      const badSpec = (await runtime.handleRpc('hq3d.studioSpec', { topic: 'nonexistent' })) as { ok: boolean }
+      assert.equal(badSpec.ok, false)
+
+      // Unit-aware 3MF & OBJ exports
+      const out3mf = (await runtime.handleRpc('hq3d.exportSculta', {
+        code: flangeSrc.code,
+        format: '3mf',
+        unit: 'mm',
+        strict: true
+      })) as { ok: boolean; dataBase64?: string; mimeType?: string }
+      assert.equal(out3mf.ok, true)
+      assert.equal(out3mf.mimeType, 'model/3mf')
+      assert.ok(Buffer.from(out3mf.dataBase64 || '', 'base64').byteLength > 100)
+
+      const outObj = (await runtime.handleRpc('hq3d.exportSculta', {
+        code: flangeSrc.code,
+        format: 'obj',
+        unit: 'mm',
+        strict: true
+      })) as { ok: boolean; dataBase64?: string }
+      assert.equal(outObj.ok, true)
+      assert.ok(Buffer.from(outObj.dataBase64 || '', 'base64').toString('utf8').includes('v '))
+
+      // Reset studio session
+      const resetRes = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'tx',
+        studioId: 'test-studio',
+        txAction: 'reset'
+      })) as { ok: boolean; invariants?: { partCount: number } }
+      assert.equal(resetRes.ok, true)
+      assert.equal(resetRes.invariants?.partCount, 0)
+    } finally {
+      await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('discovers multi-source Hosts without duplicating local and detects active Bots from worktree ps & bot work list', async () => {
+    const hosts = discoverHostDescriptors({
+      localHostname: 'workstation-a.local',
+      rawEnvs: [{ id: 'env-1', name: 'host-alpha', status: 'connected' }],
+      rawHosts: [
+        { kind: 'local', id: 'local', name: 'this machine', machineName: 'workstation-a' },
+        { kind: 'ssh', id: 'ssh:gpu-node', name: 'gpu-node', machineName: 'gpu-node', platform: 'linux', connected: true },
+        { kind: 'paired', id: 'host-alpha', name: 'host-alpha', connected: true }
+      ],
+      botClients: [
+        { name: 'workstation-a', onClient: 'c0' },
+        { name: 'host-beta', onClient: 'c1' }
+      ],
+      unreachableClients: ['host-gamma'],
+      discoveredRexHosts: [{ label: 'gpu-node', endpointHost: 'gpu-node.internal' }],
+      sshTargets: { 'host-delta': 'ops@host-delta.internal' },
+      hubRelays: {}
+    })
+
+    const ids = hosts.map((h) => h.id)
+    assert.equal(ids.includes('workstation-a'), false, 'local hostname must not duplicate local host')
+    assert.ok(ids.includes('host-alpha'))
+    assert.ok(ids.includes('gpu-node'))
+    assert.ok(ids.includes('host-beta'))
+    assert.ok(ids.includes('host-gamma'))
+    assert.ok(ids.includes('host-delta'))
+    assert.equal(hosts.filter((h) => h.id === 'gpu-node').length, 1, 'ssh + rex host must merge into 1 entry')
+    assert.equal(hosts.find((h) => h.id === 'host-alpha')?.canQueryEnvCli, true)
+    assert.equal(hosts.find((h) => h.id === 'gpu-node')?.canQueryEnvCli, false)
+
+    // Verify worktree ps active agent & bot work list active dispatch detection
+    const psAct = extractWorktreeAgentActivity({
+      bot: 'Pilot Unit',
+      botHome: true,
+      status: 'working',
+      agents: [{ agentType: 'antigravity', state: 'working', taskTitle: 'Inspect CAD scene', toolName: 'execute' }]
+    })
+    assert.equal(psAct.active, true)
+    assert.equal(psAct.title, 'Inspect CAD scene')
+    assert.equal(psAct.toolName, 'execute')
+
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-active-bot-'))
+    await fs.mkdir(path.join(tmpBots, 'pilot-unit'), { recursive: true })
+    await fs.mkdir(path.join(tmpBots, 'build-unit'), { recursive: true })
+    await fs.writeFile(path.join(tmpBots, 'pilot-unit', 'bot.json'), JSON.stringify({ id: 'b-pilot', name: 'Pilot Unit', agent: 'codex' }))
+    await fs.writeFile(path.join(tmpBots, 'build-unit', 'bot.json'), JSON.stringify({ id: 'b-build', name: 'Build Unit', agent: 'codex' }))
+
+    const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+    const runtime = new CyberHq3dRuntime(null, {
+      kernel,
+      rexBin: null,
+      cli: async (args) => {
+        if (args[0] === 'environment' && args[1] === 'list') return { environments: [] }
+        if (args[0] === 'host' && args[1] === 'list') {
+          return {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'this machine' },
+              { kind: 'ssh', id: 'ssh:remote-box', name: 'remote-box', machineName: 'remote-box', connected: true, platform: 'linux' }
+            ]
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'list') return { bots: [], clients: [{ name: 'paired-client', bots: [] }] }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            worktrees: [
+              {
+                worktreeId: 'ws-pilot',
+                path: path.join(tmpBots, 'pilot-unit'),
+                bot: 'Pilot Unit',
+                botHome: true,
+                status: 'working',
+                agents: [{ state: 'working', taskTitle: 'Coordinate fleet', toolName: 'orchestrate' }]
+              }
+            ]
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'work' && args[4] === 'Build Unit') {
+          return { items: [{ dispatchId: 'disp_build', state: 'working', title: 'Compile firmware' }] }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') return { workers: [] }
+        return null
+      }
+    })
+
+    try {
+      const snap = await runtime.refreshSnapshot()
+      assert.ok(snap.hosts.length >= 3, 'should include local + ssh remote-box + paired-client')
+      assert.equal(snap.bots.find((b) => b.name === 'Pilot Unit')?.state, 'working')
+      assert.equal(snap.bots.find((b) => b.name === 'Pilot Unit')?.activeSessionTitle, 'Coordinate fleet')
+      assert.equal(snap.bots.find((b) => b.name === 'Build Unit')?.state, 'working')
+      assert.equal(snap.bots.find((b) => b.name === 'Build Unit')?.activeSessionTitle, 'Compile firmware')
+      assert.equal(snap.summary.workingBots, 2)
+    } finally {
+      await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents Studio preset switch corruption, preserves single-part inst() exports, and returns clean bundle GLBs', async () => {
+    const tmpBots = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r1-studio-'))
+    const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+    const runtime = new CyberHq3dRuntime(null, { kernel, cli: async () => null, rexBin: null })
+    try {
+      const gundamCode = renderBlueprintScript('gundam-command', '#00f0ff')
+      const flangeCode = renderShowcasePresetScript('flange-5hole')!
+
+      const eval1 = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'eval',
+        studioId: 'preset-switch-test',
+        code: gundamCode,
+        unit: 'm',
+        strict: true
+      })) as { ok: boolean; parts?: Record<string, unknown> }
+      assert.equal(eval1.ok, true)
+      assert.ok(eval1.parts && 'leg_l' in eval1.parts)
+
+      // Preset switch with replace: true must reset previous multi-part & inst() state cleanly
+      const eval2 = (await runtime.handleRpc('hq3d.studioAction', {
+        action: 'eval',
+        studioId: 'preset-switch-test',
+        code: flangeCode,
+        unit: 'mm',
+        strict: true,
+        replace: true
+      })) as { ok: boolean; parts?: Record<string, unknown>; lint?: { clean: boolean } }
+      assert.equal(eval2.ok, true)
+      assert.deepEqual(Object.keys(eval2.parts || {}), ['flange'])
+      assert.equal(eval2.lint?.clean, true)
+
+      // Single-part + inst(...) must retain instances in both compileScriptToGlb & studioAction eval
+      const singleWithInst = `
+_fin = box(0.2, 0.2, 0.6) | bevel(sharp, 0.02) | mat("fin_mat", color=(0.1, 0.8, 1.0), metallic=0.8)
+fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group="demo/fins")
+main = cyl(0.3, 0.4, z0=0) | bevel(top_rim, 0.02) | move(3.0, 0.0, 0.0) | mat("base_mat", color=(0.5, 0.6, 0.7), metallic=0.8)
+`.trim()
+      const singleOnly = `main = cyl(0.3, 0.4, z0=0) | bevel(top_rim, 0.02) | move(3.0, 0.0, 0.0) | mat("base_mat", color=(0.5, 0.6, 0.7), metallic=0.8)`
+      const withInst = `
+_fin = box(0.2, 0.2, 0.6) | bevel(sharp, 0.02) | mat("fin_mat", color=(0.1, 0.8, 1.0), metallic=0.8)
+fins = inst(_fin, at=[(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], group="demo/fins")
+`.trim()
+      const sculta = new ScultaKernel()
+      const plainGlb = await sculta.compileScriptToGlb(singleOnly, { strict: true })
+      const instGlb = await sculta.compileScriptToGlb(singleWithInst, { strict: true })
+      assert.ok(instGlb.glb.byteLength > plainGlb.glb.byteLength)
+      const instJsonChunkLen = Buffer.from(instGlb.glb).readUInt32LE(12)
+      const instGltfText = Buffer.from(instGlb.glb).subarray(20, 20 + instJsonChunkLen).toString('utf8')
+      const instGltf = JSON.parse(instGltfText) as { nodes?: unknown[] }
+      assert.ok((instGltf.nodes?.length || 0) >= 4, 'single-part + inst() GLB must retain main part and all 3 instances')
+
+      // hq3d.getModelBundle batch RPC & maxBytes truncation
+      const bundleRes = (await runtime.handleRpc('hq3d.getModelBundle', {
+        specs: [
+          { blueprintId: 'nerv-magi-core', colorHex: '#ff6b00' },
+          { blueprintId: 'ramiel-octahedron', colorHex: '#00d4ff' },
+          { blueprintId: 'worker-pod', colorHex: '#00ff9d' }
+        ],
+        maxBytes: 720 * 1024
+      })) as { ok: boolean; models: Record<string, { ok: boolean; glbBase64?: string }> }
+      assert.equal(bundleRes.ok, true)
+      assert.equal(bundleRes.models['bp:nerv-magi-core:#ff6b00']?.ok, true)
+      assert.equal(bundleRes.models['bp:ramiel-octahedron:#00d4ff']?.ok, true)
+      assert.equal(bundleRes.models['bp:worker-pod:#00ff9d']?.ok, true)
+      assertValidGlb(Buffer.from(bundleRes.models['bp:worker-pod:#00ff9d']?.glbBase64 || '', 'base64'))
+    } finally {
+      await runtime.dispose()
+      await fs.rm(tmpBots, { recursive: true, force: true })
+    }
+  })
+
+  it('maintains deterministic snap.hosts order under out-of-order async timing and extracts ssh:// Rex endpoints + ORCA_CLI_COMMAND', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r1-tel-'))
+    const prevEnv = process.env.ORCA_CLI_COMMAND
+    try {
+      // Test ORCA_CLI_COMMAND resolution
+      const fakeOrca = path.join(tmpDir, 'orca-custom')
+      await fs.writeFile(fakeOrca, '#!/bin/sh\necho "{}"\n', { mode: 0o755 })
+      process.env.ORCA_CLI_COMMAND = fakeOrca
+      assert.equal(await resolveBin('orca'), fakeOrca)
+
+      // Test ssh:// extraction in discoverRexHosts + discoverHostDescriptors
+      const fakeRex = path.join(tmpDir, 'rex-mock')
+      const mockJson = JSON.stringify({
+        hosts: [
+          { host: { label: 'gpu-rig', endpoints: ['http://gpu-rig.local:7501', 'ssh://ops@10.20.30.40:22'] } },
+          { host: { label: 'laptop-box', endpoints: ['ssh://dev@laptop-box.example.net'] } }
+        ]
+      })
+      await fs.writeFile(fakeRex, `#!/bin/sh\necho '${mockJson}'\n`, { mode: 0o755 })
+      const rexHosts = await discoverRexHosts(fakeRex)
+      assert.equal(rexHosts.find((h) => h.label === 'gpu-rig')?.sshTarget, 'ops@10.20.30.40')
+      assert.equal(rexHosts.find((h) => h.label === 'laptop-box')?.sshTarget, 'dev@laptop-box.example.net')
+
+      const merged = discoverHostDescriptors({
+        localHostname: 'control-node.local',
+        rawEnvs: [{ id: 'e1', name: 'gpu-rig', status: 'connected' }],
+        rawHosts: [],
+        discoveredRexHosts: rexHosts,
+        sshTargets: {},
+        hubRelays: {}
+      })
+      assert.equal(merged.find((h) => h.id === 'gpu-rig')?.sshTarget, 'ops@10.20.30.40')
+
+      // Deterministic host order when first host resolves slower than third host
+      const tmpBots = path.join(tmpDir, 'bots')
+      await fs.mkdir(tmpBots, { recursive: true })
+      const kernel = new OrcaKernelService({ botsDir: tmpBots, globalSkillsDirs: [], mcpConfigPaths: [], orcaBin: null, rexBin: null, wikiBin: null })
+      const runtime = new CyberHq3dRuntime(null, {
+        kernel,
+        rexBin: null,
+        cli: async (args) => {
+          if (args[0] === 'environment' && args[1] === 'list') {
+            return {
+              environments: [
+                { id: 'e-a', name: 'host-slow', status: 'connected' },
+                { id: 'e-b', name: 'host-mid', status: 'connected' },
+                { id: 'e-c', name: 'host-fast', status: 'connected' }
+              ]
+            }
+          }
+          if (args[0] === 'host' && args[1] === 'list') return { hosts: [] }
+          if (args[0] === 'bot' && args[1] === 'list') return { bots: [] }
+          if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] }
+          if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+            const envIdx = args.indexOf('--environment')
+            const envName = envIdx >= 0 ? args[envIdx + 1] : ''
+            if (envName === 'host-slow') await new Promise((r) => setTimeout(r, 45))
+            if (envName === 'host-mid') await new Promise((r) => setTimeout(r, 20))
+            return { workers: [] }
+          }
+          return null
+        }
+      })
+      try {
+        const snap = await runtime.refreshSnapshot()
+        assert.deepEqual(
+          snap.hosts.map((h) => h.id),
+          ['local', 'host-slow', 'host-mid', 'host-fast']
+        )
+      } finally {
+        await runtime.dispose()
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.ORCA_CLI_COMMAND
+      else process.env.ORCA_CLI_COMMAND = prevEnv
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('R2 polish: filters SSH aliases, deduplicates macOS clients, slims panel pushes <200KiB, resolves mission titles, and bundles host-carrier accents', async () => {
+    // 1) Exclude git/VM SSH aliases & deduplicate paired macOS GUI client into existing mac env host
+    const hosts = discoverHostDescriptors({
+      localHostname: 'control-node.local',
+      rawEnvs: [
+        { id: 'env-mac', name: 'macbook-dev', status: 'connected' },
+        { id: 'env-gpu', name: 'gpu-worker-01', status: 'connected' }
+      ],
+      rawHosts: [
+        { name: 'github.com', kind: 'ssh', status: 'offline' },
+        { name: 'gitlab.com', kind: 'ssh', status: 'offline' },
+        { name: 'colima', kind: 'ssh', status: 'online' },
+        { name: 'lima-default', kind: 'ssh', status: 'offline' },
+        { name: 'stale-ssh-box', kind: 'ssh', status: 'offline' }
+      ],
+      botClients: [
+        { id: 'client-1', name: 'Ops Laptop', platform: 'darwin', onClient: 'client-1', connected: true },
+        { id: 'client-2', name: 'Ops MacBook', onClient: 'client-2', connected: true }
+      ],
+      discoveredRexHosts: [],
+      sshTargets: {},
+      hubRelays: {}
+    })
+    const hostIds = hosts.map((h) => h.id)
+    assert.deepEqual(hostIds, ['macbook-dev', 'gpu-worker-01'])
+
+    // 1b) sanitizeActiveTitle strips Orca mail envelopes & task preambles
+    assert.equal(
+      sanitizeActiveTitle('──── From: peer:peerconv_1\nTo: self\nSubject: Ship R3 telemetry polish\n\nBody lines here'),
+      'Ship R3 telemetry polish'
+    )
+    assert.equal(
+      sanitizeActiveTitle(
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n...\n=== TASK ===\n# R3 Final Surgical Fix (`feat/v020`, Item #1023)\n\nDetails'
+      ),
+      'R3 Final Surgical Fix (`feat/v020`, Item #1023)'
+    )
+    const psExtracted = extractWorktreeAgentActivity({
+      workspaceId: 'wt-mail',
+      path: '/tmp/wt-mail',
+      status: 'working',
+      agents: [
+        {
+          state: 'working',
+          lastAsked: '──── From: peer:peerconv_abc\nSubject: Review PR #42 with token=sk-live-secret123456\n\nPlease review.'
+        }
+      ]
+    })
+    assert.equal(psExtracted.title?.startsWith('Review PR #42'), true)
+    assert.equal(containsUnredactedSecret(psExtracted.title || ''), false)
+
+    // 2) buildPanelPushSnapshot keeps bloated snapshots <200 KiB and triggers refreshRequired fallback above 220 KiB
+    const makeWorker = (idx: number, state: WorkerNodeInfo['state']): WorkerNodeInfo => ({
+      id: `w-${idx}`,
+      title: `Worker task ${idx} ${'x'.repeat(180)}`,
+      host: 'local',
+      bot: null,
+      parentBotWorkspaceId: null,
+      squadId: 'core',
+      agent: 'codex',
+      state,
+      branch: `feat/task-${idx}`,
+      workspaceId: null,
+      workspacePath: `/tmp/ws-${idx}`,
+      sessionId: null,
+      terminalId: null,
+      dispatchId: null,
+      sessionTitle: null,
+      activeToolName: null,
+      lastActivityAt: Date.now() - idx * 1000,
+      progressPct: null,
+      stalled: false
+    })
+    const workers: WorkerNodeInfo[] = [
+      makeWorker(1, 'working'),
+      makeWorker(2, 'permission'),
+      ...Array.from({ length: 80 }, (_, idx) => makeWorker(idx + 10, 'succeeded'))
+    ]
+    const bigLine = 'log-output-'.repeat(45)
+    const bloatedSnap: Hq3dSnapshot = {
+      generatedAt: 1700000000000,
+      controlHostId: 'local',
+      controlHostLabel: 'control-node',
+      themeMode: 'hybrid',
+      hosts: [
+        {
+          id: 'local',
+          label: 'control-node',
+          role: 'Control Plane',
+          endpoint: 'local',
+          online: true,
+          isControlPlane: true,
+          activeWorkers: 1,
+          totalWorkspaces: 2,
+          specs: 'Apple Silicon',
+          metrics: null,
+          rex: {
+            available: true,
+            version: '0.1.0',
+            sessionCount: 1,
+            blockCount: 40,
+            restoreTrustedCount: 1,
+            restoreTotalCount: 1,
+            oscCounts: { working: 1, blocked: 0, done: 0, error: 0 },
+            blocks: Array.from({ length: 40 }, (_, i) => ({
+              blockId: `blk-${i}`,
+              sessionId: 'sess-1',
+              sessionLabel: 'main',
+              label: `block-${i}`,
+              host: 'local',
+              agent: 'codex',
+              cwd: '/tmp',
+              oscState: i === 0 ? 'working' : 'idle',
+              oscKind: null,
+              oscProgress: null,
+              oscApp: null,
+              oscTitle: null,
+              oscMsg: null,
+              lastLine: bigLine,
+              tailLines: Array.from({ length: 12 }, () => bigLine),
+              updatedAt: 1700000000000
+            }))
+          }
+        }
+      ],
+      bots: [],
+      squads: [],
+      workers,
+      needsYou: [],
+      opsFeed: Array.from({ length: 80 }, (_, i) => ({
+        id: `op-${i}`,
+        ts: 1700000000000 - i,
+        severity: 'info' as const,
+        category: 'job' as const,
+        message: `Event ${i} ${'z'.repeat(180)}`
+      })),
+      rex: {
+        mode: 'auto',
+        rexAvailable: true,
+        enabledHosts: 1,
+        totalHosts: 1,
+        totalSessions: 1,
+        totalBlocks: 40,
+        avgLatencyMs: 12,
+        maxLatencyMs: 12,
+        restoreTrustedCount: 1,
+        restoreTotalCount: 1,
+        restorePct: 100,
+        oscCounts: { working: 1, blocked: 0, done: 0, error: 0 },
+        tokenSavingsPct: null,
+        hosts: []
+      },
+      rsiEval: null,
+      knowledgeOrbit: {
+        wiki: { available: false, hubId: '', spaceCount: 0, pageCount: 0 },
+        memory: { botCount: 0, totalLines: 0, overBudgetBots: 0, noteFilesCount: 0 },
+        skills: { installedCount: 0, globalCount: 0, perBotCount: 0 },
+        mcp: { globalCount: 0, perBotCount: 0, connectedCount: 0 }
+      },
+      blueprints: SCULTA_BLUEPRINTS,
+      studioPresets: SCULTA_STUDIO_PRESETS,
+      customModels: [],
+      config: { wallUrl: null, llmWikiHubId: '', pollIntervalSec: 5, rexMode: 'auto' },
+      summary: { totalBots: 0, workingBots: 0, onlineHosts: 1, totalHosts: 1, activeWorkers: 1, needsYouCount: 0, defcon: 3 }
+    }
+    const slim = buildPanelPushSnapshot(bloatedSnap) as unknown as Hq3dSnapshot
+    const slimBytes = Buffer.byteLength(JSON.stringify(slim), 'utf8')
+    assert.ok(slimBytes < 200 * 1024, `expected slim push < 200 KiB, got ${slimBytes}`)
+    assert.equal(slim.workers.some((w) => w.state === 'working'), true)
+    assert.equal(slim.workers.some((w) => w.state === 'permission'), true)
+    assert.ok(slim.workers.filter((w) => w.state === 'succeeded').length <= 20)
+    assert.equal(slim.blueprints.length, 0)
+    assert.equal(slim.hosts[0]?.rex?.blocks?.[0]?.tailLines?.length, 4)
+
+    // Oversized un-trimmable payload must degrade cleanly to { refreshRequired: true }
+    const giantSnap: Hq3dSnapshot = {
+      ...bloatedSnap,
+      needsYou: Array.from({ length: 25 }, (_, i) => ({
+        id: `ny-${i}`,
+        kind: 'item' as const,
+        number: i,
+        bot: 'AlphaBot',
+        host: 'local',
+        title: `Need ${i}`,
+        question: 'Q'.repeat(10_000),
+        replyCount: 0,
+        chatId: null,
+        chatTitle: null,
+        workspaceId: null,
+        workspacePath: null,
+        terminalId: null,
+        updatedAt: null
+      }))
+    }
+    const fallbackPush = buildPanelPushSnapshot(giantSnap) as { refreshRequired?: boolean }
+    assert.equal(fallbackPush.refreshRequired, true)
+
+    // 3) Generic-title bot chat mission fallback + host-carrier bundle prefetch colors
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hq3d-r2-'))
+    try {
+      const botDir = path.join(tmpDir, 'bots', 'alpha-lead')
+      await fs.mkdir(botDir, { recursive: true })
+      await fs.writeFile(
+        path.join(botDir, 'SOUL.md'),
+        '# Alpha Lead\n\nCoordinates release verification.\n'
+      )
+      const kernel = new OrcaKernelService({
+        botsDir: path.join(tmpDir, 'bots'),
+        globalSkillsDirs: [],
+        mcpConfigPaths: [],
+        orcaBin: null,
+        rexBin: null,
+        wikiBin: null
+      })
+      const runtime = new CyberHq3dRuntime(null, {
+        kernel,
+        rexBin: null,
+        cli: async (args) => {
+          if (args[0] === 'environment' && args[1] === 'list') return { environments: [] }
+          if (args[0] === 'host' && args[1] === 'list') return { hosts: [] }
+          if (args[0] === 'bot' && args[1] === 'list') {
+            return {
+              bots: [
+                {
+                  name: 'Alpha Lead',
+                  dir: 'alpha-lead',
+                  home: botDir,
+                  agent: 'claude',
+                  state: 'working',
+                  working: true
+                }
+              ]
+            }
+          }
+          if (args[0] === 'bot' && args[1] === 'chats') {
+            return {
+              chats: [
+                {
+                  id: 'chat-1',
+                  title: 'Alpha Lead',
+                  lastAsked: 'Ship v0.2.0 telemetry polish with token=sk-live-secret123456789',
+                  lastActivityAt: Date.now()
+                }
+              ]
+            }
+          }
+          if (args[0] === 'worktree' && args[1] === 'ps') {
+            return {
+              worktrees: [
+                {
+                  id: 'wt-alpha',
+                  path: botDir,
+                  status: 'working',
+                  displayName: 'Alpha Lead',
+                  agent: { state: 'working', cli: 'claude' }
+                }
+              ]
+            }
+          }
+          if (args[0] === 'orchestration' && args[1] === 'worker-list') return { workers: [] }
+          return null
+        }
+      })
+      try {
+        const snap = await runtime.refreshSnapshot()
+        const alpha = snap.bots.find((b) => b.name === 'Alpha Lead')
+        assert.ok(alpha)
+        assert.ok(alpha.activeSessionTitle?.includes('Ship v0.2.0 telemetry polish'))
+        assert.equal(containsUnredactedSecret(alpha.activeSessionTitle || ''), false)
+
+        const carrierBundle = (await runtime.handleRpc('hq3d.getModelBundle', {
+          specs: [
+            { blueprintId: 'host-carrier', colorHex: '#22d3ee' },
+            { blueprintId: 'host-carrier', colorHex: '#ef4444' },
+            { blueprintId: 'host-carrier', colorHex: '#38bdf8' },
+            { blueprintId: 'host-carrier', colorHex: '#475569' }
+          ],
+          maxBytes: 720 * 1024
+        })) as { ok: boolean; models: Record<string, { ok: boolean; glbBase64?: string }> }
+        assert.equal(carrierBundle.ok, true)
+        for (const color of ['#22d3ee', '#ef4444', '#38bdf8', '#475569']) {
+          const entry = carrierBundle.models[`bp:host-carrier:${color}`]
+          assert.equal(entry?.ok, true, `expected host-carrier ${color} bundle entry to succeed`)
+          assertValidGlb(Buffer.from(entry?.glbBase64 || '', 'base64'))
+        }
+      } finally {
+        await runtime.dispose()
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
   })
 })

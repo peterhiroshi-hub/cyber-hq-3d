@@ -54,6 +54,9 @@ async function main() {
   let skelUtilsCode = await fs.readFile(path.join(threeJsm, 'utils', 'SkeletonUtils.js'), 'utf8')
   skelUtilsCode = skelUtilsCode.replace(/from\s+['"]three['"]/g, "from './three.module.min.js'")
 
+  let roomEnvCode = await fs.readFile(path.join(threeJsm, 'environments', 'RoomEnvironment.js'), 'utf8')
+  roomEnvCode = roomEnvCode.replace(/from\s+['"]three['"]/g, "from './three.module.min.js'")
+
   const minifyJs = async (code, filename) => {
     if (!esbuild) {
       return code
@@ -74,6 +77,7 @@ async function main() {
   await fs.writeFile(path.join(THREE_DEST, 'GLTFLoader.js'), await minifyJs(gltfCode, 'GLTFLoader.js'), 'utf8')
   await fs.writeFile(path.join(THREE_DEST, 'BufferGeometryUtils.js'), await minifyJs(bufUtilsCode, 'BufferGeometryUtils.js'), 'utf8')
   await fs.writeFile(path.join(THREE_DEST, 'SkeletonUtils.js'), await minifyJs(skelUtilsCode, 'SkeletonUtils.js'), 'utf8')
+  await fs.writeFile(path.join(THREE_DEST, 'RoomEnvironment.js'), await minifyJs(roomEnvCode, 'RoomEnvironment.js'), 'utf8')
 
   const files = []
   for (const dir of [SCULTA_DEST, THREE_DEST]) {
