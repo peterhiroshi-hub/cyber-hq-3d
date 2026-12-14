@@ -6,20 +6,20 @@ Standalone 3D Orca plugin (`v0.3.0` — **GeoFront Ascension**) powered by **`sc
 
 ## Showcase
 
-### Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief
-![Hybrid NERV x UC 3D Theater - Live Ops HUD, Host Carriers & Executive Brief](./assets/cover.webp)
+### GeoFront Ascension (Hybrid) - Armored Squad Hangar Islands, AT-Field Shaders & Executive Brief
+![GeoFront Ascension (Hybrid) - Armored Squad Hangar Islands, AT-Field Shaders & Executive Brief](./assets/cover.webp)
 
-### Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges
-![Gundam UC Doctrine - Studio PBR Mecha Hangar Close-Up & CAD Edges](./assets/screenshot-gundam.webp)
+### Gundam UC Doctrine - Folded Squad Crest Mode, Hangar Formation & Squad Inspector
+![Gundam UC Doctrine - Folded Squad Crest Mode, Hangar Formation & Squad Inspector](./assets/screenshot-gundam.webp)
 
-### Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid
-![Fleet & Ops Command Matrix - GPU/CPU Telemetry & Squads Grid](./assets/screenshot-eva.webp)
+### Fleet & Ops Command Matrix - Collapsible Squad Dock Cards & Multi-Host GPU Telemetry
+![Fleet & Ops Command Matrix - Collapsible Squad Dock Cards & Multi-Host GPU Telemetry](./assets/screenshot-eva.webp)
 
-### Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions
-![Rex 1.0.1 War Room & OSC 7501 Cockpit - Live Terminal Streams & Arm Decisions](./assets/screenshot-rex.webp)
+### Rex 1.0.1 War Room & OSC 7501 Cockpit - Trimmed Streams & Arm Decisions
+![Rex 1.0.1 War Room & OSC 7501 Cockpit - Trimmed Streams & Arm Decisions](./assets/screenshot-rex.webp)
 
-### Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export
-![Sculta CAD Studio - Pure-Rust WASM 3D PBR, Lint Critic & Multi-Format Export](./assets/screenshot-forge.webp)
+### Sculta CAD Studio - Watertight GeoFront Squad Beacon (4 FlushContacts, 0 Warnings)
+![Sculta CAD Studio - Watertight GeoFront Squad Beacon (4 FlushContacts, 0 Warnings)](./assets/screenshot-forge.webp)
 
 ## Key Capabilities (`v0.3.0`)
 
