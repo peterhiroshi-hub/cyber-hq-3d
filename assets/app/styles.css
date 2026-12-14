@@ -1246,7 +1246,9 @@ body.theme-eva .stage-wrap {
     top: var(--rail-top, 50px);
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    justify-content: stretch;
     gap: 4px 6px;
+    max-width: none;
     max-height: 112px;
     overflow-y: auto;
     scrollbar-gutter: stable;
